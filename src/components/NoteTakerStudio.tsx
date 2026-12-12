@@ -17,6 +17,7 @@ import { MarkdownMath } from "./MarkdownMath";
 import { SubjectManager } from "./studio/SubjectManager";
 import { UserRoleManager } from "./studio/UserRoleManager";
 import {
+  pollUntilCompleted,
   readJsonResponse,
   uploadFilesDirect,
 } from "@/lib/supabase/upload-client";
@@ -48,6 +49,7 @@ export function NoteTakerStudio({
   );
   const [noteFiles, setNoteFiles] = useState<File[]>([]);
   const [ingestingNote, setIngestingNote] = useState(false);
+  const [noteProgress, setNoteProgress] = useState<string>("");
   const [activeDraft, setActiveDraft] = useState<Lecture | null>(null);
   const [savingDraft, setSavingDraft] = useState(false);
   const [publishingDraft, setPublishingDraft] = useState(false);
@@ -59,6 +61,7 @@ export function NoteTakerStudio({
   const [pyqExamType, setPyqExamType] = useState<string>("");
   const [pyqFiles, setPyqFiles] = useState<File[]>([]);
   const [ingestingPyq, setIngestingPyq] = useState(false);
+  const [pyqProgress, setPyqProgress] = useState<string>("");
   const [pyqResult, setPyqResult] = useState<{
     subjectName: string;
     year: number;
@@ -76,10 +79,12 @@ export function NoteTakerStudio({
     setErrorMsg("");
     setNoteMessage("");
     setIngestingNote(true);
+    setNoteProgress("Uploading files to storage...");
 
     try {
       const uploadedFiles = await uploadFilesDirect("notes-media", noteFiles);
 
+      setNoteProgress("Starting Gemini Vision job...");
       const res = await fetch("/api/notes/ingest", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -89,7 +94,29 @@ export function NoteTakerStudio({
           uploadedFiles,
         }),
       });
-      const data = await readJsonResponse<{ lecture?: Lecture }>(res);
+
+      let data = await readJsonResponse<{
+        status?: string;
+        interactionId?: string;
+        lectureId?: string;
+        geminiFileNames?: string[];
+        lecture?: Lecture;
+      }>(res);
+
+      if (data.status === "processing" && data.interactionId && data.lectureId) {
+        setNoteProgress("Reading handwritten notes in background...");
+        data = await pollUntilCompleted(
+          "/api/notes/ingest/status",
+          {
+            interactionId: data.interactionId,
+            lectureId: data.lectureId,
+            geminiFileNames: data.geminiFileNames ?? [],
+          },
+          (secs) =>
+            setNoteProgress(`Reading handwritten notes with Gemini AI (${secs}s)...`)
+        );
+      }
+
       if (!data.lecture) {
         throw new Error("Failed to process handwritten notes");
       }
@@ -104,6 +131,7 @@ export function NoteTakerStudio({
       setErrorMsg(err instanceof Error ? err.message : "Upload failed");
     } finally {
       setIngestingNote(false);
+      setNoteProgress("");
     }
   };
 
@@ -179,10 +207,12 @@ export function NoteTakerStudio({
     setErrorMsg("");
     setPyqResult(null);
     setIngestingPyq(true);
+    setPyqProgress("Uploading PYQ files to storage...");
 
     try {
       const uploadedFiles = await uploadFilesDirect("pyq-pdfs", pyqFiles);
 
+      setPyqProgress("Starting Gemini PYQ extraction...");
       const res = await fetch("/api/pyqs/ingest", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -193,7 +223,14 @@ export function NoteTakerStudio({
           uploadedFiles,
         }),
       });
-      const data = await readJsonResponse<{
+      let data = await readJsonResponse<{
+        status?: string;
+        interactionId?: string;
+        uploadedFiles?: unknown[];
+        overrideSubjectId?: string | null;
+        overrideYear?: number | null;
+        overrideExamType?: string | null;
+        geminiFileNames?: string[];
         paper?: { year: number };
         subject?: { code: string; name: string };
         stats?: {
@@ -202,6 +239,25 @@ export function NoteTakerStudio({
           newClusters: number;
         };
       }>(res);
+
+      if (data.status === "processing" && data.interactionId) {
+        setPyqProgress("Extracting & clustering PYQs in background...");
+        data = await pollUntilCompleted(
+          "/api/pyqs/ingest/status",
+          {
+            interactionId: data.interactionId,
+            uploadedFiles: data.uploadedFiles ?? uploadedFiles,
+            overrideSubjectId: data.overrideSubjectId ?? null,
+            overrideYear: data.overrideYear ?? null,
+            overrideExamType: data.overrideExamType ?? null,
+            geminiFileNames: data.geminiFileNames ?? [],
+          },
+          (secs) =>
+            setPyqProgress(
+              `Extracting, sorting & clustering questions (${secs}s)...`
+            )
+        );
+      }
 
       if (!data.stats) {
         throw new Error("PYQ ingestion failed");
@@ -219,6 +275,7 @@ export function NoteTakerStudio({
       setErrorMsg(err instanceof Error ? err.message : "PYQ upload failed");
     } finally {
       setIngestingPyq(false);
+      setPyqProgress("");
     }
   };
 
@@ -389,7 +446,7 @@ export function NoteTakerStudio({
                   {ingestingNote ? (
                     <>
                       <Loader2 className="h-4 w-4 animate-spin" />
-                      Reading handwriting with Gemini Vision...
+                      {noteProgress || "Reading handwriting with Gemini Vision..."}
                     </>
                   ) : (
                     <>
@@ -674,7 +731,7 @@ export function NoteTakerStudio({
                 {ingestingPyq ? (
                   <>
                     <Loader2 className="h-4 w-4 animate-spin" />
-                    Extracting, auto-sorting & clustering questions...
+                    {pyqProgress || "Extracting, auto-sorting & clustering questions..."}
                   </>
                 ) : (
                   <>

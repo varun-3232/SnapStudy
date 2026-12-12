@@ -1,6 +1,11 @@
 import { createAdminSupabase } from "@/lib/supabase/admin";
 import { requireNoteTakerApi } from "@/lib/supabase/auth-helpers";
-import { parsePyqDocument, storeAndClusterPyqQuestions } from "@/lib/gemini/ingest-pyq";
+import { TERMINAL_FAILURE_STATUSES } from "@/lib/gemini/ingest-notes";
+import {
+  finalizePyqFromOutput,
+  startPyqIngestionJob,
+} from "@/lib/gemini/ingest-pyq";
+import { cleanupGeminiFiles } from "@/lib/gemini/media";
 import {
   downloadStagingFiles,
   type DownloadedMediaFile,
@@ -88,7 +93,7 @@ export async function POST(request: Request) {
     );
   }
 
-  const parsed = await parsePyqDocument({
+  const { interaction, geminiFileNames } = await startPyqIngestionJob({
     files: mediaFiles.map((e) => ({
       buffer: e.buffer,
       mimeType: e.mimeType,
@@ -100,91 +105,48 @@ export async function POST(request: Request) {
     overrideExamType,
   });
 
-  const matchedSubject =
-    (overrideSubjectId ? subjects.find((s) => s.id === overrideSubjectId) : undefined) ??
-    subjects.find(
-      (s) => s.code.toLowerCase() === parsed.detected_subject_code.toLowerCase()
-    ) ??
-    subjects[0];
-
-  const finalYear = overrideYear || parsed.year || new Date().getFullYear();
-  const finalExamType = (overrideExamType || parsed.exam_type || "endsem") as
-    | "midsem"
-    | "endsem"
-    | "quiz"
-    | "other";
-
-  const firstFile = mediaFiles[0];
-  const safeFileName = (firstFile.fileName || "pyq.pdf").replace(/[^a-zA-Z0-9._-]/g, "_");
-  const storagePath = `${matchedSubject.code}/${finalYear}-${finalExamType}-${Date.now()}-${safeFileName}`;
-
-  let moved = false;
-  if (firstFile.storagePath) {
-    const { error: moveErr } = await admin.storage
-      .from("pyq-pdfs")
-      .move(firstFile.storagePath, storagePath);
-    moved = !moveErr;
-  }
-  if (!moved) {
-    await admin.storage
-      .from("pyq-pdfs")
-      .upload(storagePath, firstFile.buffer, {
-        contentType: firstFile.mimeType,
-        upsert: true,
-      });
+  if (interaction.status === "completed") {
+    try {
+      const result = await finalizePyqFromOutput(
+        admin,
+        {
+          userId: auth.profile.id,
+          subjects,
+          overrideSubjectId,
+          overrideYear,
+          overrideExamType,
+          primaryFile: mediaFiles[0],
+          extraStagingPaths: mediaFiles
+            .slice(1)
+            .map((f) => f.storagePath)
+            .filter((p): p is string => Boolean(p)),
+        },
+        interaction.output_text
+      );
+      return Response.json({ status: "completed", ...result }, { status: 201 });
+    } finally {
+      await cleanupGeminiFiles(geminiFileNames);
+    }
   }
 
-  // Clean up any extra staging files beyond the primary stored file
-  const extraStagingPaths = mediaFiles
-    .slice(1)
-    .map((f) => f.storagePath)
-    .filter((p): p is string => Boolean(p));
-  if (extraStagingPaths.length > 0) {
-    await admin.storage.from("pyq-pdfs").remove(extraStagingPaths);
-  }
-
-  const { data: paper, error: paperErr } = await admin
-    .from("pyq_papers")
-    .insert({
-      subject_id: matchedSubject.id,
-      uploaded_by: auth.profile.id,
-      year: finalYear,
-      exam_type: finalExamType,
-      title: parsed.title || `${finalYear} ${finalExamType.toUpperCase()}`,
-      storage_path: storagePath,
-      status: "published",
-    })
-    .select("*")
-    .single();
-
-  if (paperErr || !paper) {
+  if (TERMINAL_FAILURE_STATUSES.has(interaction.status ?? "")) {
+    await cleanupGeminiFiles(geminiFileNames);
     return Response.json(
-      { error: paperErr?.message ?? "Failed to create PYQ paper record" },
+      { error: `Gemini PYQ processing failed (${interaction.status})` },
       { status: 500 }
     );
   }
 
-  const unitMap = new Map<number, string>();
-  for (const u of matchedSubject.syllabus_units ?? []) {
-    unitMap.set(u.unit_number, u.id);
-  }
-
-  const stats = await storeAndClusterPyqQuestions({
-    paperId: paper.id,
-    subjectId: matchedSubject.id,
-    subjectName: matchedSubject.name,
-    year: finalYear,
-    examType: finalExamType,
-    questions: parsed.questions ?? [],
-    unitMap,
-  });
-
   return Response.json(
     {
-      paper,
-      subject: { id: matchedSubject.id, code: matchedSubject.code, name: matchedSubject.name },
-      stats,
+      status: "processing",
+      interactionId: interaction.id,
+      uploadedFiles: uploadedRefs,
+      overrideSubjectId,
+      overrideYear,
+      overrideExamType,
+      geminiFileNames,
     },
-    { status: 201 }
+    { status: 202 }
   );
 }

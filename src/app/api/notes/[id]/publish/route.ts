@@ -3,6 +3,8 @@ import { requireNoteTakerApi } from "@/lib/supabase/auth-helpers";
 import { chunkMarkdown, embedText } from "@/lib/gemini/client";
 import type { DiagramDescription } from "@/types/database";
 
+export const maxDuration = 60;
+
 export async function POST(
   request: Request,
   context: { params: Promise<{ id: string }> }
@@ -65,23 +67,25 @@ export async function POST(
 
   const subjectMeta = updated.subject as { name?: string; code?: string } | null;
 
-  for (let i = 0; i < chunks.length; i++) {
-    const embedding = await embedText(chunks[i]);
-    await admin.from("document_chunks").insert({
-      source_type: "lecture",
-      source_id: updated.id,
-      subject_id: updated.subject_id,
-      unit_id: updated.unit_id,
-      content: chunks[i],
-      metadata: {
-        title: updated.title,
-        lecture_date: updated.lecture_date,
-        subject_name: subjectMeta?.name ?? "",
-        subject_code: subjectMeta?.code ?? "",
-        chunk_index: i,
-      },
-      embedding,
-    });
+  const embeddings = await Promise.all(chunks.map((chunk) => embedText(chunk)));
+  if (embeddings.length > 0) {
+    await admin.from("document_chunks").insert(
+      chunks.map((chunk, i) => ({
+        source_type: "lecture",
+        source_id: updated.id,
+        subject_id: updated.subject_id,
+        unit_id: updated.unit_id,
+        content: chunk,
+        metadata: {
+          title: updated.title,
+          lecture_date: updated.lecture_date,
+          subject_name: subjectMeta?.name ?? "",
+          subject_code: subjectMeta?.code ?? "",
+          chunk_index: i,
+        },
+        embedding: embeddings[i],
+      }))
+    );
   }
 
   return Response.json({ lecture: updated, indexedChunks: chunks.length });

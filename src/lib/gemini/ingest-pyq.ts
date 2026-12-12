@@ -1,3 +1,4 @@
+import type { SupabaseClient } from "@supabase/supabase-js";
 import {
   GEMINI_CHAT_MODEL,
   GEMINI_FAST_MODEL,
@@ -5,7 +6,7 @@ import {
   getGeminiClient,
   parseStructuredOutput,
 } from "./client";
-import { prepareGeminiMediaParts } from "./media";
+import { cleanupGeminiFiles, prepareGeminiMediaParts } from "./media";
 import { createAdminSupabase } from "@/lib/supabase/admin";
 import type { Subject, SyllabusUnit } from "@/types/database";
 
@@ -26,13 +27,13 @@ export interface ParsedPyqPaper {
   questions: ExtractedPyqQuestion[];
 }
 
-export async function parsePyqDocument(params: {
+export async function startPyqIngestionJob(params: {
   files: { buffer?: Buffer; base64?: string; mimeType: string; fileName?: string }[];
   subjects: (Subject & { syllabus_units?: SyllabusUnit[] })[];
   overrideSubjectId?: string | null;
   overrideYear?: number | null;
   overrideExamType?: string | null;
-}): Promise<ParsedPyqPaper> {
+}) {
   const ai = getGeminiClient();
 
   const subjectCatalog = params.subjects
@@ -61,13 +62,16 @@ Instructions:
 5. Use valid LaTeX ($...$) for any math symbols/equations inside **raw_question_text**.
 6. Assign each question its **marks** (or null), best matching **unit_number** from that subject's syllabus (or null), a short **topic_tag** (2-5 words, e.g., "Dijkstra Algorithm", "Normalization"), and **has_diagram** boolean.`;
 
-  const { parts: mediaParts, cleanup } = await prepareGeminiMediaParts(params.files);
+  const { parts: mediaParts, uploadedNames } = await prepareGeminiMediaParts(
+    params.files
+  );
 
   try {
     const interaction = await ai.interactions.create({
       model: GEMINI_CHAT_MODEL,
       input: [{ type: "text", text: prompt }, ...mediaParts],
-      store: false,
+      background: true,
+      store: true,
       response_format: {
         type: "text",
         mime_type: "application/json",
@@ -106,10 +110,112 @@ Instructions:
       },
     });
 
-    return parseStructuredOutput<ParsedPyqPaper>(interaction.output_text);
-  } finally {
-    await cleanup();
+    return { interaction, geminiFileNames: uploadedNames };
+  } catch (err) {
+    await cleanupGeminiFiles(uploadedNames);
+    throw err;
   }
+}
+
+export async function finalizePyqFromOutput(
+  admin: SupabaseClient,
+  params: {
+    userId: string;
+    subjects: (Subject & { syllabus_units?: SyllabusUnit[] })[];
+    overrideSubjectId?: string | null;
+    overrideYear?: number | null;
+    overrideExamType?: string | null;
+    primaryFile: { storagePath?: string; fileName: string; mimeType: string; buffer?: Buffer };
+    extraStagingPaths?: string[];
+  },
+  outputText: string | null | undefined
+) {
+  const parsed = parseStructuredOutput<ParsedPyqPaper>(outputText);
+
+  const matchedSubject =
+    (params.overrideSubjectId
+      ? params.subjects.find((s) => s.id === params.overrideSubjectId)
+      : undefined) ??
+    params.subjects.find(
+      (s) => s.code.toLowerCase() === parsed.detected_subject_code.toLowerCase()
+    ) ??
+    params.subjects[0];
+
+  const finalYear = params.overrideYear || parsed.year || new Date().getFullYear();
+  const finalExamType = (params.overrideExamType || parsed.exam_type || "endsem") as
+    | "midsem"
+    | "endsem"
+    | "quiz"
+    | "other";
+
+  const safeFileName = (params.primaryFile.fileName || "pyq.pdf").replace(
+    /[^a-zA-Z0-9._-]/g,
+    "_"
+  );
+  const storagePath = `${matchedSubject.code}/${finalYear}-${finalExamType}-${Date.now()}-${safeFileName}`;
+
+  let moved = false;
+  if (params.primaryFile.storagePath) {
+    const { error: moveErr } = await admin.storage
+      .from("pyq-pdfs")
+      .move(params.primaryFile.storagePath, storagePath);
+    moved = !moveErr;
+  }
+  if (!moved && params.primaryFile.buffer) {
+    await admin.storage
+      .from("pyq-pdfs")
+      .upload(storagePath, params.primaryFile.buffer, {
+        contentType: params.primaryFile.mimeType,
+        upsert: true,
+      });
+  }
+
+  if (params.extraStagingPaths && params.extraStagingPaths.length > 0) {
+    await admin.storage.from("pyq-pdfs").remove(params.extraStagingPaths);
+  }
+
+  const { data: paper, error: paperErr } = await admin
+    .from("pyq_papers")
+    .insert({
+      subject_id: matchedSubject.id,
+      uploaded_by: params.userId,
+      year: finalYear,
+      exam_type: finalExamType,
+      title: parsed.title || `${finalYear} ${finalExamType.toUpperCase()}`,
+      storage_path: storagePath,
+      status: "published",
+    })
+    .select("*")
+    .single();
+
+  if (paperErr || !paper) {
+    throw new Error(paperErr?.message ?? "Failed to create PYQ paper record");
+  }
+
+  const unitMap = new Map<number, string>();
+  for (const u of matchedSubject.syllabus_units ?? []) {
+    unitMap.set(u.unit_number, u.id);
+  }
+
+  const stats = await storeAndClusterPyqQuestions({
+    paperId: paper.id,
+    subjectId: matchedSubject.id,
+    subjectName: matchedSubject.name,
+    year: finalYear,
+    examType: finalExamType,
+    questions: parsed.questions ?? [],
+    unitMap,
+  });
+
+  return {
+    paper,
+    subject: {
+      id: matchedSubject.id,
+      code: matchedSubject.code,
+      name: matchedSubject.name,
+    },
+    stats,
+  };
 }
 
 interface CandidateCluster {
@@ -182,8 +288,14 @@ export async function storeAndClusterPyqQuestions(params: {
   let matchedRepeated = 0;
   let newClusters = 0;
 
-  for (const q of params.questions) {
-    const embedding = await embedText(`${q.topic_tag}: ${q.raw_question_text}`);
+  // Compute embeddings in parallel to stay well within serverless function limits
+  const embeddings = await Promise.all(
+    params.questions.map((q) => embedText(`${q.topic_tag}: ${q.raw_question_text}`))
+  );
+
+  for (let idx = 0; idx < params.questions.length; idx++) {
+    const q = params.questions[idx];
+    const embedding = embeddings[idx];
     const unitId = q.unit_number ? params.unitMap.get(q.unit_number) ?? null : null;
 
     const { data: candidates } = await admin.rpc("match_question_clusters", {

@@ -23,6 +23,12 @@ export type GeminiMediaPart =
 
 const INLINE_TOTAL_LIMIT_BYTES = 3_500_000;
 
+export async function cleanupGeminiFiles(names: string[] | undefined) {
+  if (!names || names.length === 0) return;
+  const ai = getGeminiClient();
+  await Promise.allSettled(names.map((name) => ai.files.delete({ name })));
+}
+
 /**
  * Prepares multimodal parts for Gemini Interactions API.
  * Small payloads are sent inline; larger files are uploaded via the Gemini Files API
@@ -30,6 +36,7 @@ const INLINE_TOTAL_LIMIT_BYTES = 3_500_000;
  */
 export async function prepareGeminiMediaParts(files: RawMediaFile[]): Promise<{
   parts: GeminiMediaPart[];
+  uploadedNames: string[];
   cleanup: () => Promise<void>;
 }> {
   const ai = getGeminiClient();
@@ -54,7 +61,7 @@ export async function prepareGeminiMediaParts(files: RawMediaFile[]): Promise<{
       data: item.buffer.toString("base64"),
       mime_type: item.mimeType,
     }));
-    return { parts, cleanup: async () => {} };
+    return { parts, uploadedNames: [], cleanup: async () => {} };
   }
 
   const uploadedNames: string[] = [];
@@ -94,11 +101,9 @@ export async function prepareGeminiMediaParts(files: RawMediaFile[]): Promise<{
     });
   }
 
-  const cleanup = async () => {
-    await Promise.allSettled(
-      uploadedNames.map((name) => ai.files.delete({ name }))
-    );
+  return {
+    parts,
+    uploadedNames,
+    cleanup: () => cleanupGeminiFiles(uploadedNames),
   };
-
-  return { parts, cleanup };
 }

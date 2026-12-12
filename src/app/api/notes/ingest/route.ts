@@ -1,6 +1,11 @@
 import { createAdminSupabase } from "@/lib/supabase/admin";
 import { requireNoteTakerApi } from "@/lib/supabase/auth-helpers";
-import { parseHandwrittenNotes } from "@/lib/gemini/ingest-notes";
+import {
+  finalizeLectureFromOutput,
+  startHandwrittenNotesJob,
+  TERMINAL_FAILURE_STATUSES,
+} from "@/lib/gemini/ingest-notes";
+import { cleanupGeminiFiles } from "@/lib/gemini/media";
 import {
   downloadStagingFiles,
   type DownloadedMediaFile,
@@ -84,34 +89,19 @@ export async function POST(request: Request) {
     );
   }
 
-  const parsed = await parseHandwrittenNotes({
-    files: mediaFiles.map((f) => ({
-      buffer: f.buffer,
-      mimeType: f.mimeType,
-      fileName: f.fileName,
-    })),
-    subjectName: subject.name,
-    subjectCode: subject.code,
-    lectureDate,
-    syllabusUnits,
-  });
-
-  const matchedUnit = parsed.matched_unit_number
-    ? syllabusUnits.find((u) => u.unit_number === parsed.matched_unit_number)
-    : undefined;
-
+  // Create the draft lecture & store original pages up front so background Gemini job
+  // never causes a Vercel 504 timeout on large PDFs.
   const { data: lecture, error: lecErr } = await admin
     .from("lectures")
     .insert({
       subject_id: subject.id,
-      unit_id: matchedUnit?.id ?? null,
       uploaded_by: auth.profile.id,
       lecture_date: lectureDate,
-      title: parsed.title,
-      summary_md: parsed.summary_md,
-      transcript_md: parsed.transcript_md,
-      key_formulas: parsed.key_formulas ?? [],
-      diagram_descriptions: parsed.diagram_descriptions ?? [],
+      title: "Processing handwritten notes...",
+      summary_md: "",
+      transcript_md: "",
+      key_formulas: [],
+      diagram_descriptions: [],
       status: "draft",
     })
     .select("*")
@@ -124,7 +114,6 @@ export async function POST(request: Request) {
     );
   }
 
-  const uploadedAssets = [];
   for (let i = 0; i < mediaFiles.length; i++) {
     const item = mediaFiles[i];
     const safeName = item.fileName.replace(/[^a-zA-Z0-9._-]/g, "_");
@@ -148,36 +137,68 @@ export async function POST(request: Request) {
     }
 
     if (storedOk) {
-      const { data: asset } = await admin
-        .from("lecture_assets")
-        .insert({
-          lecture_id: lecture.id,
-          storage_path: storagePath,
-          mime_type: item.mimeType,
-          file_name: item.fileName,
-          page_order: i + 1,
-        })
-        .select("*")
-        .single();
-
-      if (asset) {
-        const { data: signed } = await admin.storage
-          .from("notes-media")
-          .createSignedUrl(storagePath, 3600);
-        uploadedAssets.push({ ...asset, signed_url: signed?.signedUrl });
-      }
+      await admin.from("lecture_assets").insert({
+        lecture_id: lecture.id,
+        storage_path: storagePath,
+        mime_type: item.mimeType,
+        file_name: item.fileName,
+        page_order: i + 1,
+      });
     }
   }
 
-  return Response.json(
-    {
-      lecture: {
-        ...lecture,
-        subject,
-        unit: matchedUnit ?? null,
-        assets: uploadedAssets,
+  try {
+    const { interaction, geminiFileNames } = await startHandwrittenNotesJob({
+      files: mediaFiles.map((f) => ({
+        buffer: f.buffer,
+        mimeType: f.mimeType,
+        fileName: f.fileName,
+      })),
+      subjectName: subject.name,
+      subjectCode: subject.code,
+      lectureDate,
+      syllabusUnits,
+    });
+
+    if (interaction.status === "completed") {
+      try {
+        const finalized = await finalizeLectureFromOutput(
+          admin,
+          lecture.id,
+          interaction.output_text
+        );
+        return Response.json(
+          { status: "completed", lecture: finalized },
+          { status: 201 }
+        );
+      } finally {
+        await cleanupGeminiFiles(geminiFileNames);
+      }
+    }
+
+    if (TERMINAL_FAILURE_STATUSES.has(interaction.status ?? "")) {
+      await cleanupGeminiFiles(geminiFileNames);
+      await admin.from("lectures").delete().eq("id", lecture.id);
+      return Response.json(
+        { error: `Gemini processing ${interaction.status}` },
+        { status: 500 }
+      );
+    }
+
+    return Response.json(
+      {
+        status: "processing",
+        interactionId: interaction.id,
+        lectureId: lecture.id,
+        geminiFileNames,
       },
-    },
-    { status: 201 }
-  );
+      { status: 202 }
+    );
+  } catch (err) {
+    await admin.from("lectures").delete().eq("id", lecture.id);
+    return Response.json(
+      { error: err instanceof Error ? err.message : "Failed to start AI processing" },
+      { status: 500 }
+    );
+  }
 }

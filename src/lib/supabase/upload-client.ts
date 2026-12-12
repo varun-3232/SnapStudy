@@ -80,3 +80,32 @@ export async function uploadFilesDirect(
 
   return refs;
 }
+
+export async function pollUntilCompleted<T extends { status?: string }>(
+  statusUrl: string,
+  payload: Record<string, unknown>,
+  onProgress?: (elapsedSeconds: number) => void
+): Promise<T> {
+  const intervalMs = 3000;
+  const maxAttempts = 120; // up to 6 minutes
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    await new Promise((r) => setTimeout(r, intervalMs));
+    onProgress?.(attempt * 3);
+
+    const res = await fetch(statusUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await readJsonResponse<T>(res);
+    if (data.status !== "processing") {
+      return data;
+    }
+  }
+
+  throw new Error(
+    "AI processing is taking longer than expected. Please check Pending Drafts in a moment or try splitting the PDF."
+  );
+}
+

@@ -1,5 +1,6 @@
+import type { SupabaseClient } from "@supabase/supabase-js";
 import { GEMINI_CHAT_MODEL, getGeminiClient, parseStructuredOutput } from "./client";
-import { prepareGeminiMediaParts } from "./media";
+import { cleanupGeminiFiles, prepareGeminiMediaParts } from "./media";
 import type { DiagramDescription, SyllabusUnit } from "@/types/database";
 
 export interface NoteFileInput {
@@ -18,13 +19,20 @@ export interface ParsedLectureNotes {
   diagram_descriptions: DiagramDescription[];
 }
 
-export async function parseHandwrittenNotes(params: {
+export const TERMINAL_FAILURE_STATUSES = new Set([
+  "failed",
+  "cancelled",
+  "incomplete",
+  "budget_exceeded",
+]);
+
+export async function startHandwrittenNotesJob(params: {
   files: NoteFileInput[];
   subjectName: string;
   subjectCode: string;
   lectureDate: string;
   syllabusUnits: SyllabusUnit[];
-}): Promise<ParsedLectureNotes> {
+}) {
   const ai = getGeminiClient();
 
   const unitGuide =
@@ -55,13 +63,16 @@ Instructions:
 7. Pick the best **matched_unit_number** from the syllabus units above, or null if none fit.
 8. Generate a concise, descriptive **title** for this lecture.`;
 
-  const { parts: mediaParts, cleanup } = await prepareGeminiMediaParts(params.files);
+  const { parts: mediaParts, uploadedNames } = await prepareGeminiMediaParts(
+    params.files
+  );
 
   try {
     const interaction = await ai.interactions.create({
       model: GEMINI_CHAT_MODEL,
       input: [{ type: "text", text: prompt }, ...mediaParts],
-      store: false,
+      background: true,
+      store: true,
       response_format: {
         type: "text",
         mime_type: "application/json",
@@ -98,8 +109,71 @@ Instructions:
       },
     });
 
-    return parseStructuredOutput<ParsedLectureNotes>(interaction.output_text);
-  } finally {
-    await cleanup();
+    return { interaction, geminiFileNames: uploadedNames };
+  } catch (err) {
+    await cleanupGeminiFiles(uploadedNames);
+    throw err;
   }
+}
+
+export async function finalizeLectureFromOutput(
+  admin: SupabaseClient,
+  lectureId: string,
+  outputText: string | null | undefined
+) {
+  const parsed = parseStructuredOutput<ParsedLectureNotes>(outputText);
+
+  const { data: existingLecture, error: lecFetchErr } = await admin
+    .from("lectures")
+    .select("id, subject_id")
+    .eq("id", lectureId)
+    .single();
+
+  if (lecFetchErr || !existingLecture) {
+    throw new Error(lecFetchErr?.message ?? "Draft lecture not found");
+  }
+
+  const { data: units } = await admin
+    .from("syllabus_units")
+    .select("*")
+    .eq("subject_id", existingLecture.subject_id)
+    .order("unit_number", { ascending: true });
+
+  const syllabusUnits = (units as SyllabusUnit[]) ?? [];
+  const matchedUnit = parsed.matched_unit_number
+    ? syllabusUnits.find((u) => u.unit_number === parsed.matched_unit_number)
+    : undefined;
+
+  const { data: lecture, error: updateErr } = await admin
+    .from("lectures")
+    .update({
+      unit_id: matchedUnit?.id ?? null,
+      title: parsed.title,
+      summary_md: parsed.summary_md,
+      transcript_md: parsed.transcript_md,
+      key_formulas: parsed.key_formulas ?? [],
+      diagram_descriptions: parsed.diagram_descriptions ?? [],
+      updated_at: new Date().toISOString(),
+    })
+    .eq("id", lectureId)
+    .select("*, subject:subjects(*), unit:syllabus_units(*), assets:lecture_assets(*)")
+    .single();
+
+  if (updateErr || !lecture) {
+    throw new Error(updateErr?.message ?? "Failed to update draft lecture");
+  }
+
+  const assets = [...(lecture.assets ?? [])].sort(
+    (a, b) => a.page_order - b.page_order
+  );
+  const assetsWithUrls = await Promise.all(
+    assets.map(async (asset) => {
+      const { data: signed } = await admin.storage
+        .from("notes-media")
+        .createSignedUrl(asset.storage_path, 3600);
+      return { ...asset, signed_url: signed?.signedUrl };
+    })
+  );
+
+  return { ...lecture, assets: assetsWithUrls };
 }
