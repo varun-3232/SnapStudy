@@ -75,11 +75,11 @@ export function AppShell({
         <div className="flex items-center justify-between px-4 py-4 border-b border-[#e5e2d9]">
           <Link href="/" className="flex items-center gap-2.5">
             <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#c96442] text-white font-semibold text-sm">
-              CM
+              SS
             </div>
             <div>
               <p className="text-sm font-semibold text-[#1f1e1b] leading-tight">
-                ClassMind AI
+                SnapStudy
               </p>
               <p className="text-[11px] text-[#636058]">Shared Study Brain</p>
             </div>
@@ -212,7 +212,7 @@ export function AppShell({
             <Menu className="h-5 w-5" />
           </button>
           <span className="text-sm font-semibold text-[#1f1e1b]">
-            ClassMind AI
+            SnapStudy
           </span>
         </header>
         <main className="flex-1 min-h-0 overflow-y-auto">{children}</main>

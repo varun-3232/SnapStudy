@@ -1,22 +1,44 @@
 import { createAdminSupabase } from "@/lib/supabase/admin";
 import { requireNoteTakerApi } from "@/lib/supabase/auth-helpers";
 import { parseHandwrittenNotes } from "@/lib/gemini/ingest-notes";
+import {
+  downloadStagingFiles,
+  type DownloadedMediaFile,
+  type UploadedFileRef,
+} from "@/lib/supabase/storage";
 import type { SyllabusUnit } from "@/types/database";
+
+export const maxDuration = 60;
 
 export async function POST(request: Request) {
   const auth = await requireNoteTakerApi();
   if (auth.error) return auth.error;
 
-  const formData = await request.formData();
-  const subjectId = String(formData.get("subjectId") ?? "");
-  const lectureDate =
-    String(formData.get("lectureDate") ?? "") ||
-    new Date().toISOString().slice(0, 10);
-  const files = formData
-    .getAll("files")
-    .filter((f): f is File => f instanceof File && f.size > 0);
+  const contentType = request.headers.get("content-type") ?? "";
+  let subjectId = "";
+  let lectureDate = new Date().toISOString().slice(0, 10);
+  let uploadedRefs: UploadedFileRef[] = [];
+  let formFiles: File[] = [];
 
-  if (!subjectId || files.length === 0) {
+  if (contentType.includes("application/json")) {
+    const body = (await request.json().catch(() => ({}))) as {
+      subjectId?: string;
+      lectureDate?: string;
+      uploadedFiles?: UploadedFileRef[];
+    };
+    subjectId = String(body.subjectId ?? "");
+    lectureDate = String(body.lectureDate ?? "") || lectureDate;
+    uploadedRefs = body.uploadedFiles ?? [];
+  } else {
+    const formData = await request.formData();
+    subjectId = String(formData.get("subjectId") ?? "");
+    lectureDate = String(formData.get("lectureDate") ?? "") || lectureDate;
+    formFiles = formData
+      .getAll("files")
+      .filter((f): f is File => f instanceof File && f.size > 0);
+  }
+
+  if (!subjectId || (uploadedRefs.length === 0 && formFiles.length === 0)) {
     return Response.json(
       { error: "Subject and at least one image or PDF file are required" },
       { status: 400 }
@@ -38,23 +60,33 @@ export async function POST(request: Request) {
     (a, b) => a.unit_number - b.unit_number
   );
 
-  const encodedFiles = await Promise.all(
-    files.map(async (file) => {
-      const arrayBuf = await file.arrayBuffer();
-      const buffer = Buffer.from(arrayBuf);
-      return {
-        file,
-        buffer,
-        base64: buffer.toString("base64"),
-        mimeType: file.type || "image/jpeg",
-        fileName: file.name || "note-page.jpg",
-      };
-    })
-  );
+  let mediaFiles: DownloadedMediaFile[];
+  try {
+    mediaFiles =
+      uploadedRefs.length > 0
+        ? await downloadStagingFiles(
+            admin,
+            "notes-media",
+            auth.profile.id,
+            uploadedRefs
+          )
+        : await Promise.all(
+            formFiles.map(async (file) => ({
+              buffer: Buffer.from(await file.arrayBuffer()),
+              mimeType: file.type || "image/jpeg",
+              fileName: file.name || "note-page.jpg",
+            }))
+          );
+  } catch (err) {
+    return Response.json(
+      { error: err instanceof Error ? err.message : "Failed to load uploaded files" },
+      { status: 400 }
+    );
+  }
 
   const parsed = await parseHandwrittenNotes({
-    files: encodedFiles.map((f) => ({
-      base64: f.base64,
+    files: mediaFiles.map((f) => ({
+      buffer: f.buffer,
       mimeType: f.mimeType,
       fileName: f.fileName,
     })),
@@ -93,19 +125,29 @@ export async function POST(request: Request) {
   }
 
   const uploadedAssets = [];
-  for (let i = 0; i < encodedFiles.length; i++) {
-    const item = encodedFiles[i];
+  for (let i = 0; i < mediaFiles.length; i++) {
+    const item = mediaFiles[i];
     const safeName = item.fileName.replace(/[^a-zA-Z0-9._-]/g, "_");
     const storagePath = `${subject.code}/${lecture.id}/${i + 1}-${safeName}`;
 
-    const { error: uploadErr } = await admin.storage
-      .from("notes-media")
-      .upload(storagePath, item.buffer, {
-        contentType: item.mimeType,
-        upsert: true,
-      });
+    let storedOk = false;
+    if (item.storagePath) {
+      const { error: moveErr } = await admin.storage
+        .from("notes-media")
+        .move(item.storagePath, storagePath);
+      storedOk = !moveErr;
+    }
+    if (!storedOk) {
+      const { error: uploadErr } = await admin.storage
+        .from("notes-media")
+        .upload(storagePath, item.buffer, {
+          contentType: item.mimeType,
+          upsert: true,
+        });
+      storedOk = !uploadErr;
+    }
 
-    if (!uploadErr) {
+    if (storedOk) {
       const { data: asset } = await admin
         .from("lecture_assets")
         .insert({

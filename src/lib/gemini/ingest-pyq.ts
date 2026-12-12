@@ -5,6 +5,7 @@ import {
   getGeminiClient,
   parseStructuredOutput,
 } from "./client";
+import { prepareGeminiMediaParts } from "./media";
 import { createAdminSupabase } from "@/lib/supabase/admin";
 import type { Subject, SyllabusUnit } from "@/types/database";
 
@@ -26,7 +27,7 @@ export interface ParsedPyqPaper {
 }
 
 export async function parsePyqDocument(params: {
-  files: { base64: string; mimeType: string }[];
+  files: { buffer?: Buffer; base64?: string; mimeType: string; fileName?: string }[];
   subjects: (Subject & { syllabus_units?: SyllabusUnit[] })[];
   overrideSubjectId?: string | null;
   overrideYear?: number | null;
@@ -60,55 +61,55 @@ Instructions:
 5. Use valid LaTeX ($...$) for any math symbols/equations inside **raw_question_text**.
 6. Assign each question its **marks** (or null), best matching **unit_number** from that subject's syllabus (or null), a short **topic_tag** (2-5 words, e.g., "Dijkstra Algorithm", "Normalization"), and **has_diagram** boolean.`;
 
-  const mediaParts = params.files.map((file) =>
-    file.mimeType === "application/pdf"
-      ? { type: "document" as const, data: file.base64, mime_type: "application/pdf" as const }
-      : { type: "image" as const, data: file.base64, mime_type: file.mimeType }
-  );
+  const { parts: mediaParts, cleanup } = await prepareGeminiMediaParts(params.files);
 
-  const interaction = await ai.interactions.create({
-    model: GEMINI_CHAT_MODEL,
-    input: [{ type: "text", text: prompt }, ...mediaParts],
-    store: false,
-    response_format: {
-      type: "text",
-      mime_type: "application/json",
-      schema: {
-        type: "object",
-        properties: {
-          detected_subject_code: { type: "string" },
-          year: { type: "integer" },
-          exam_type: { type: "string", enum: ["midsem", "endsem", "quiz", "other"] },
-          title: { type: "string" },
-          questions: {
-            type: "array",
-            items: {
-              type: "object",
-              properties: {
-                question_number: { type: "string" },
-                raw_question_text: { type: "string" },
-                marks: { type: ["number", "null"] },
-                unit_number: { type: ["integer", "null"] },
-                topic_tag: { type: "string" },
-                has_diagram: { type: "boolean" },
+  try {
+    const interaction = await ai.interactions.create({
+      model: GEMINI_CHAT_MODEL,
+      input: [{ type: "text", text: prompt }, ...mediaParts],
+      store: false,
+      response_format: {
+        type: "text",
+        mime_type: "application/json",
+        schema: {
+          type: "object",
+          properties: {
+            detected_subject_code: { type: "string" },
+            year: { type: "integer" },
+            exam_type: { type: "string", enum: ["midsem", "endsem", "quiz", "other"] },
+            title: { type: "string" },
+            questions: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  question_number: { type: "string" },
+                  raw_question_text: { type: "string" },
+                  marks: { type: ["number", "null"] },
+                  unit_number: { type: ["integer", "null"] },
+                  topic_tag: { type: "string" },
+                  has_diagram: { type: "boolean" },
+                },
+                required: [
+                  "question_number",
+                  "raw_question_text",
+                  "marks",
+                  "unit_number",
+                  "topic_tag",
+                  "has_diagram",
+                ],
               },
-              required: [
-                "question_number",
-                "raw_question_text",
-                "marks",
-                "unit_number",
-                "topic_tag",
-                "has_diagram",
-              ],
             },
           },
+          required: ["detected_subject_code", "year", "exam_type", "title", "questions"],
         },
-        required: ["detected_subject_code", "year", "exam_type", "title", "questions"],
       },
-    },
-  });
+    });
 
-  return parseStructuredOutput<ParsedPyqPaper>(interaction.output_text);
+    return parseStructuredOutput<ParsedPyqPaper>(interaction.output_text);
+  } finally {
+    await cleanup();
+  }
 }
 
 interface CandidateCluster {

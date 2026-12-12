@@ -16,6 +16,10 @@ import { AppShell } from "./AppShell";
 import { MarkdownMath } from "./MarkdownMath";
 import { SubjectManager } from "./studio/SubjectManager";
 import { UserRoleManager } from "./studio/UserRoleManager";
+import {
+  readJsonResponse,
+  uploadFilesDirect,
+} from "@/lib/supabase/upload-client";
 import type { Lecture, Profile, Subject } from "@/types/database";
 
 interface NoteTakerStudioProps {
@@ -74,15 +78,20 @@ export function NoteTakerStudio({
     setIngestingNote(true);
 
     try {
-      const fd = new FormData();
-      fd.append("subjectId", noteSubjectId);
-      fd.append("lectureDate", lectureDate);
-      noteFiles.forEach((f) => fd.append("files", f));
+      const uploadedFiles = await uploadFilesDirect("notes-media", noteFiles);
 
-      const res = await fetch("/api/notes/ingest", { method: "POST", body: fd });
-      const data = (await res.json()) as { lecture?: Lecture; error?: string };
-      if (!res.ok || !data.lecture) {
-        throw new Error(data.error || "Failed to process handwritten notes");
+      const res = await fetch("/api/notes/ingest", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          subjectId: noteSubjectId,
+          lectureDate,
+          uploadedFiles,
+        }),
+      });
+      const data = await readJsonResponse<{ lecture?: Lecture }>(res);
+      if (!data.lecture) {
+        throw new Error("Failed to process handwritten notes");
       }
 
       setActiveDraft(data.lecture);
@@ -123,7 +132,7 @@ export function NoteTakerStudio({
           transcript_md: activeDraft.transcript_md,
         }),
       });
-      if (!res.ok) throw new Error("Failed to save draft");
+      await readJsonResponse(res);
       setNoteMessage("Draft saved.");
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Save failed");
@@ -148,8 +157,7 @@ export function NoteTakerStudio({
           transcript_md: activeDraft.transcript_md,
         }),
       });
-      const data = (await res.json()) as { indexedChunks?: number; error?: string };
-      if (!res.ok) throw new Error(data.error || "Publish failed");
+      const data = await readJsonResponse<{ indexedChunks?: number }>(res);
 
       setDrafts((prev) => prev.filter((d) => d.id !== activeDraft.id));
       const publishedId = activeDraft.id;
@@ -173,14 +181,19 @@ export function NoteTakerStudio({
     setIngestingPyq(true);
 
     try {
-      const fd = new FormData();
-      if (pyqSubjectId) fd.append("subjectId", pyqSubjectId);
-      if (pyqYear) fd.append("year", pyqYear);
-      if (pyqExamType) fd.append("examType", pyqExamType);
-      pyqFiles.forEach((f) => fd.append("files", f));
+      const uploadedFiles = await uploadFilesDirect("pyq-pdfs", pyqFiles);
 
-      const res = await fetch("/api/pyqs/ingest", { method: "POST", body: fd });
-      const data = (await res.json()) as {
+      const res = await fetch("/api/pyqs/ingest", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          subjectId: pyqSubjectId || null,
+          year: pyqYear || null,
+          examType: pyqExamType || null,
+          uploadedFiles,
+        }),
+      });
+      const data = await readJsonResponse<{
         paper?: { year: number };
         subject?: { code: string; name: string };
         stats?: {
@@ -188,11 +201,10 @@ export function NoteTakerStudio({
           matchedRepeated: number;
           newClusters: number;
         };
-        error?: string;
-      };
+      }>(res);
 
-      if (!res.ok || !data.stats) {
-        throw new Error(data.error || "PYQ ingestion failed");
+      if (!data.stats) {
+        throw new Error("PYQ ingestion failed");
       }
 
       setPyqFiles([]);

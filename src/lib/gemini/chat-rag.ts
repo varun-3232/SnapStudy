@@ -117,7 +117,7 @@ export async function streamExamPrepChat(params: {
 }) {
   const ai = getGeminiClient();
 
-  const systemInstruction = `You are ClassMind AI, a Claude-inspired study assistant built for a college class.
+  const systemInstruction = `You are SnapStudy, a Claude-inspired study assistant built for a college class.
 Active Subject Scope: ${params.subjectLabel}
 
 CORE GROUNDING RULES:

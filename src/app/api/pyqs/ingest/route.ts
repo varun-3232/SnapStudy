@@ -1,23 +1,49 @@
 import { createAdminSupabase } from "@/lib/supabase/admin";
 import { requireNoteTakerApi } from "@/lib/supabase/auth-helpers";
 import { parsePyqDocument, storeAndClusterPyqQuestions } from "@/lib/gemini/ingest-pyq";
+import {
+  downloadStagingFiles,
+  type DownloadedMediaFile,
+  type UploadedFileRef,
+} from "@/lib/supabase/storage";
 import type { Subject, SyllabusUnit } from "@/types/database";
+
+export const maxDuration = 60;
 
 export async function POST(request: Request) {
   const auth = await requireNoteTakerApi();
   if (auth.error) return auth.error;
 
-  const formData = await request.formData();
-  const overrideSubjectId = String(formData.get("subjectId") ?? "") || null;
-  const yearRaw = String(formData.get("year") ?? "");
-  const overrideYear = yearRaw ? Number(yearRaw) : null;
-  const overrideExamType = String(formData.get("examType") ?? "") || null;
+  const contentType = request.headers.get("content-type") ?? "";
+  let overrideSubjectId: string | null = null;
+  let overrideYear: number | null = null;
+  let overrideExamType: string | null = null;
+  let uploadedRefs: UploadedFileRef[] = [];
+  let formFiles: File[] = [];
 
-  const files = formData
-    .getAll("files")
-    .filter((f): f is File => f instanceof File && f.size > 0);
+  if (contentType.includes("application/json")) {
+    const body = (await request.json().catch(() => ({}))) as {
+      subjectId?: string | null;
+      year?: string | number | null;
+      examType?: string | null;
+      uploadedFiles?: UploadedFileRef[];
+    };
+    overrideSubjectId = body.subjectId ? String(body.subjectId) : null;
+    overrideYear = body.year ? Number(body.year) : null;
+    overrideExamType = body.examType ? String(body.examType) : null;
+    uploadedRefs = body.uploadedFiles ?? [];
+  } else {
+    const formData = await request.formData();
+    overrideSubjectId = String(formData.get("subjectId") ?? "") || null;
+    const yearRaw = String(formData.get("year") ?? "");
+    overrideYear = yearRaw ? Number(yearRaw) : null;
+    overrideExamType = String(formData.get("examType") ?? "") || null;
+    formFiles = formData
+      .getAll("files")
+      .filter((f): f is File => f instanceof File && f.size > 0);
+  }
 
-  if (files.length === 0) {
+  if (uploadedRefs.length === 0 && formFiles.length === 0) {
     return Response.json(
       { error: "Please upload at least one PYQ PDF or image" },
       { status: 400 }
@@ -38,20 +64,36 @@ export async function POST(request: Request) {
 
   const subjects = subjectsData as (Subject & { syllabus_units?: SyllabusUnit[] })[];
 
-  const encoded = await Promise.all(
-    files.map(async (file) => {
-      const buf = Buffer.from(await file.arrayBuffer());
-      return {
-        file,
-        buffer: buf,
-        base64: buf.toString("base64"),
-        mimeType: file.type || "application/pdf",
-      };
-    })
-  );
+  let mediaFiles: DownloadedMediaFile[];
+  try {
+    mediaFiles =
+      uploadedRefs.length > 0
+        ? await downloadStagingFiles(
+            admin,
+            "pyq-pdfs",
+            auth.profile.id,
+            uploadedRefs
+          )
+        : await Promise.all(
+            formFiles.map(async (file) => ({
+              buffer: Buffer.from(await file.arrayBuffer()),
+              mimeType: file.type || "application/pdf",
+              fileName: file.name || "pyq.pdf",
+            }))
+          );
+  } catch (err) {
+    return Response.json(
+      { error: err instanceof Error ? err.message : "Failed to load uploaded files" },
+      { status: 400 }
+    );
+  }
 
   const parsed = await parsePyqDocument({
-    files: encoded.map((e) => ({ base64: e.base64, mimeType: e.mimeType })),
+    files: mediaFiles.map((e) => ({
+      buffer: e.buffer,
+      mimeType: e.mimeType,
+      fileName: e.fileName,
+    })),
     subjects,
     overrideSubjectId,
     overrideYear,
@@ -72,16 +114,34 @@ export async function POST(request: Request) {
     | "quiz"
     | "other";
 
-  const firstFile = encoded[0];
-  const safeFileName = (firstFile.file.name || "pyq.pdf").replace(/[^a-zA-Z0-9._-]/g, "_");
+  const firstFile = mediaFiles[0];
+  const safeFileName = (firstFile.fileName || "pyq.pdf").replace(/[^a-zA-Z0-9._-]/g, "_");
   const storagePath = `${matchedSubject.code}/${finalYear}-${finalExamType}-${Date.now()}-${safeFileName}`;
 
-  await admin.storage
-    .from("pyq-pdfs")
-    .upload(storagePath, firstFile.buffer, {
-      contentType: firstFile.mimeType,
-      upsert: true,
-    });
+  let moved = false;
+  if (firstFile.storagePath) {
+    const { error: moveErr } = await admin.storage
+      .from("pyq-pdfs")
+      .move(firstFile.storagePath, storagePath);
+    moved = !moveErr;
+  }
+  if (!moved) {
+    await admin.storage
+      .from("pyq-pdfs")
+      .upload(storagePath, firstFile.buffer, {
+        contentType: firstFile.mimeType,
+        upsert: true,
+      });
+  }
+
+  // Clean up any extra staging files beyond the primary stored file
+  const extraStagingPaths = mediaFiles
+    .slice(1)
+    .map((f) => f.storagePath)
+    .filter((p): p is string => Boolean(p));
+  if (extraStagingPaths.length > 0) {
+    await admin.storage.from("pyq-pdfs").remove(extraStagingPaths);
+  }
 
   const { data: paper, error: paperErr } = await admin
     .from("pyq_papers")

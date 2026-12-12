@@ -34,10 +34,10 @@ function LoginForm() {
       <div className="w-full max-w-md rounded-3xl border border-[#e5e2d9] bg-white p-8 shadow-sm space-y-6">
         <div className="text-center space-y-2">
           <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-[#c96442] text-white font-bold text-lg">
-            CM
+            SS
           </div>
           <h1 className="text-2xl font-semibold text-[#1f1e1b]">
-            ClassMind AI
+            SnapStudy
           </h1>
           <p className="text-sm text-[#636058]">
             Your class&apos;s shared AI study brain for daily handwritten notes,
