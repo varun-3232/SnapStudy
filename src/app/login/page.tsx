@@ -1,8 +1,10 @@
 "use client";
 
 import { Suspense, useState } from "react";
+import Image from "next/image";
 import { useSearchParams } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
+import { InstallAppButton } from "@/components/InstallAppButton";
 import { BookOpen, Flame, Sparkles } from "lucide-react";
 
 function LoginForm() {
@@ -33,9 +35,13 @@ function LoginForm() {
     <div className="min-h-screen bg-[#faf9f5] flex items-center justify-center p-4">
       <div className="w-full max-w-md rounded-3xl border border-[#e5e2d9] bg-white p-8 shadow-sm space-y-6">
         <div className="text-center space-y-2">
-          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-[#c96442] text-white font-bold text-lg">
-            SS
-          </div>
+          <Image
+            src="/icons/icon-192.png"
+            alt="SnapStudy"
+            width={56}
+            height={56}
+            className="mx-auto h-14 w-14 rounded-2xl object-cover shadow-sm"
+          />
           <h1 className="text-2xl font-semibold text-[#1f1e1b]">
             SnapStudy
           </h1>
@@ -73,6 +79,8 @@ function LoginForm() {
         >
           {loading ? "Redirecting to Google..." : "Continue with Google"}
         </button>
+
+        <InstallAppButton className="w-full" />
 
         <p className="text-center text-[11px] text-[#8a867c]">
           Requires your class invite code after sign-in.

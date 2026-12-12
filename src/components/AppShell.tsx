@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import Image from "next/image";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
@@ -14,6 +15,7 @@ import {
   X,
 } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
+import { InstallAppButton } from "./InstallAppButton";
 import type { ChatSession, Profile } from "@/types/database";
 
 interface AppShellProps {
@@ -74,9 +76,13 @@ export function AppShell({
       <div className="flex flex-col min-h-0 flex-1">
         <div className="flex items-center justify-between px-4 py-4 border-b border-[#e5e2d9]">
           <Link href="/" className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#c96442] text-white font-semibold text-sm">
-              SS
-            </div>
+            <Image
+              src="/icons/icon-192.png"
+              alt="SnapStudy"
+              width={32}
+              height={32}
+              className="h-8 w-8 rounded-lg object-cover shrink-0"
+            />
             <div>
               <p className="text-sm font-semibold text-[#1f1e1b] leading-tight">
                 SnapStudy
@@ -168,22 +174,25 @@ export function AppShell({
         )}
       </div>
 
-      <div className="border-t border-[#e5e2d9] p-3 flex items-center justify-between gap-2">
-        <div className="min-w-0">
-          <p className="truncate text-xs font-medium text-[#1f1e1b]">
-            {profile.full_name || profile.email}
-          </p>
-          <span className="inline-block mt-0.5 rounded bg-[#e5e2d9] px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-[#636058]">
-            {roleLabel}
-          </span>
+      <div className="border-t border-[#e5e2d9] p-3 space-y-2">
+        <InstallAppButton className="w-full" />
+        <div className="flex items-center justify-between gap-2">
+          <div className="min-w-0">
+            <p className="truncate text-xs font-medium text-[#1f1e1b]">
+              {profile.full_name || profile.email}
+            </p>
+            <span className="inline-block mt-0.5 rounded bg-[#e5e2d9] px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-[#636058]">
+              {roleLabel}
+            </span>
+          </div>
+          <button
+            onClick={handleSignOut}
+            title="Sign out"
+            className="p-2 rounded-lg text-[#636058] hover:bg-[#e5e2d9] hover:text-[#1f1e1b] transition-colors cursor-pointer"
+          >
+            <LogOut className="h-4 w-4" />
+          </button>
         </div>
-        <button
-          onClick={handleSignOut}
-          title="Sign out"
-          className="p-2 rounded-lg text-[#636058] hover:bg-[#e5e2d9] hover:text-[#1f1e1b] transition-colors cursor-pointer"
-        >
-          <LogOut className="h-4 w-4" />
-        </button>
       </div>
     </div>
   );
