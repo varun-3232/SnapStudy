@@ -1,5 +1,5 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { GEMINI_CHAT_MODEL, getGeminiClient, parseStructuredOutput } from "./client";
+import { GEMINI_FAST_MODEL, getGeminiClient, parseStructuredOutput } from "./client";
 import { cleanupGeminiFiles, prepareGeminiMediaParts } from "./media";
 import type { DiagramDescription, SyllabusUnit } from "@/types/database";
 
@@ -69,7 +69,7 @@ Instructions:
 
   try {
     const interaction = await ai.interactions.create({
-      model: GEMINI_CHAT_MODEL,
+      model: GEMINI_FAST_MODEL,
       input: [{ type: "text", text: prompt }, ...mediaParts],
       background: true,
       store: true,

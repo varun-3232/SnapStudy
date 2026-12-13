@@ -1,4 +1,6 @@
 import { createClient } from "./client";
+import { mapWithConcurrency } from "@/lib/async";
+import { compressImageFile } from "@/lib/image-compress";
 import type { UploadedFileRef } from "./storage";
 
 export async function readJsonResponse<T>(res: Response): Promise<T> {
@@ -24,19 +26,23 @@ export async function readJsonResponse<T>(res: Response): Promise<T> {
 }
 
 /**
- * Uploads files directly from the browser to Supabase Storage using signed URLs
- * so large PDFs and multi-page note photos bypass Vercel's 4.5 MB API limit.
+ * Compresses note/PYQ photos in the browser and uploads all files in parallel
+ * directly to Supabase Storage using signed upload URLs.
  */
 export async function uploadFilesDirect(
   bucket: "notes-media" | "pyq-pdfs",
   files: File[]
 ): Promise<UploadedFileRef[]> {
+  const preparedFiles = await mapWithConcurrency(files, 4, (file) =>
+    compressImageFile(file)
+  );
+
   const urlRes = await fetch("/api/storage/upload-url", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       bucket,
-      files: files.map((f) => ({
+      files: preparedFiles.map((f) => ({
         fileName: f.name || "upload",
         mimeType: f.type || "application/octet-stream",
         size: f.size,
@@ -54,10 +60,8 @@ export async function uploadFilesDirect(
   }>(urlRes);
 
   const supabase = createClient();
-  const refs: UploadedFileRef[] = [];
 
-  for (let i = 0; i < files.length; i++) {
-    const file = files[i];
+  return mapWithConcurrency(preparedFiles, 4, async (file, i) => {
     const target = uploads[i];
     const { error } = await supabase.storage
       .from(bucket)
@@ -71,14 +75,12 @@ export async function uploadFilesDirect(
       );
     }
 
-    refs.push({
+    return {
       storagePath: target.path,
       mimeType: file.type || target.mimeType,
       fileName: target.fileName,
-    });
-  }
-
-  return refs;
+    };
+  });
 }
 
 export async function pollUntilCompleted<T extends { status?: string }>(
@@ -86,12 +88,12 @@ export async function pollUntilCompleted<T extends { status?: string }>(
   payload: Record<string, unknown>,
   onProgress?: (elapsedSeconds: number) => void
 ): Promise<T> {
-  const intervalMs = 3000;
-  const maxAttempts = 120; // up to 6 minutes
+  const intervalMs = 1300;
+  const maxAttempts = 250; // ~5.5 minutes
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     await new Promise((r) => setTimeout(r, intervalMs));
-    onProgress?.(attempt * 3);
+    onProgress?.(Math.round((attempt * intervalMs) / 1000));
 
     const res = await fetch(statusUrl, {
       method: "POST",
@@ -108,4 +110,3 @@ export async function pollUntilCompleted<T extends { status?: string }>(
     "AI processing is taking longer than expected. Please check Pending Drafts in a moment or try splitting the PDF."
   );
 }
-

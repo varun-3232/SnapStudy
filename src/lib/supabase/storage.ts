@@ -20,8 +20,6 @@ export async function downloadStagingFiles(
   refs: UploadedFileRef[]
 ): Promise<DownloadedMediaFile[]> {
   const expectedPrefix = `staging/${userId}/`;
-  const results: DownloadedMediaFile[] = [];
-
   for (const ref of refs) {
     if (
       !ref.storagePath ||
@@ -30,25 +28,27 @@ export async function downloadStagingFiles(
     ) {
       throw new Error("Invalid uploaded file path");
     }
-
-    const { data, error } = await admin.storage
-      .from(bucket)
-      .download(ref.storagePath);
-
-    if (error || !data) {
-      throw new Error(
-        `Failed to read uploaded file "${ref.fileName}": ${error?.message ?? "not found"}`
-      );
-    }
-
-    const buffer = Buffer.from(await data.arrayBuffer());
-    results.push({
-      buffer,
-      mimeType: ref.mimeType || data.type || "application/octet-stream",
-      fileName: ref.fileName || "upload",
-      storagePath: ref.storagePath,
-    });
   }
 
-  return results;
+  return Promise.all(
+    refs.map(async (ref) => {
+      const { data, error } = await admin.storage
+        .from(bucket)
+        .download(ref.storagePath);
+
+      if (error || !data) {
+        throw new Error(
+          `Failed to read uploaded file "${ref.fileName}": ${error?.message ?? "not found"}`
+        );
+      }
+
+      const buffer = Buffer.from(await data.arrayBuffer());
+      return {
+        buffer,
+        mimeType: ref.mimeType || data.type || "application/octet-stream",
+        fileName: ref.fileName || "upload",
+        storagePath: ref.storagePath,
+      };
+    })
+  );
 }

@@ -31,8 +31,8 @@ export async function cleanupGeminiFiles(names: string[] | undefined) {
 
 /**
  * Prepares multimodal parts for Gemini Interactions API.
- * Small payloads are sent inline; larger files are uploaded via the Gemini Files API
- * so large PDFs and multi-page photos do not hit inline request limits.
+ * Small payloads are sent inline; larger files are uploaded in parallel via
+ * the Gemini Files API so large PDFs and multi-page photos skip inline limits.
  */
 export async function prepareGeminiMediaParts(files: RawMediaFile[]): Promise<{
   parts: GeminiMediaPart[];
@@ -65,45 +65,51 @@ export async function prepareGeminiMediaParts(files: RawMediaFile[]): Promise<{
   }
 
   const uploadedNames: string[] = [];
-  const parts: GeminiMediaPart[] = [];
 
-  for (const item of resolvedBuffers) {
-    const blob = new Blob([new Uint8Array(item.buffer)], {
-      type: item.mimeType,
-    });
-    let uploaded = await ai.files.upload({
-      file: blob,
-      config: {
-        mimeType: item.mimeType,
-        displayName: item.fileName,
-      },
-    });
+  try {
+    const parts = await Promise.all(
+      resolvedBuffers.map(async (item): Promise<GeminiMediaPart> => {
+        const blob = new Blob([new Uint8Array(item.buffer)], {
+          type: item.mimeType,
+        });
+        let uploaded = await ai.files.upload({
+          file: blob,
+          config: {
+            mimeType: item.mimeType,
+            displayName: item.fileName,
+          },
+        });
 
-    if (uploaded.name) {
-      const geminiFileName = uploaded.name;
-      uploadedNames.push(geminiFileName);
-      while (uploaded.state === "PROCESSING") {
-        await new Promise((r) => setTimeout(r, 1500));
-        uploaded = await ai.files.get({ name: geminiFileName });
-      }
-    }
+        if (uploaded.name) {
+          const geminiFileName = uploaded.name;
+          uploadedNames.push(geminiFileName);
+          while (uploaded.state === "PROCESSING") {
+            await new Promise((r) => setTimeout(r, 1200));
+            uploaded = await ai.files.get({ name: geminiFileName });
+          }
+        }
 
-    if (uploaded.state === "FAILED" || !uploaded.uri) {
-      throw new Error(
-        `Gemini failed to process "${item.fileName}". Please try a smaller or re-exported PDF.`
-      );
-    }
+        if (uploaded.state === "FAILED" || !uploaded.uri) {
+          throw new Error(
+            `Gemini failed to process "${item.fileName}". Please try a smaller or re-exported PDF.`
+          );
+        }
 
-    parts.push({
-      type: item.mimeType === "application/pdf" ? "document" : "image",
-      uri: uploaded.uri,
-      mime_type: item.mimeType,
-    });
+        return {
+          type: item.mimeType === "application/pdf" ? "document" : "image",
+          uri: uploaded.uri,
+          mime_type: item.mimeType,
+        };
+      })
+    );
+
+    return {
+      parts,
+      uploadedNames,
+      cleanup: () => cleanupGeminiFiles(uploadedNames),
+    };
+  } catch (err) {
+    await cleanupGeminiFiles(uploadedNames);
+    throw err;
   }
-
-  return {
-    parts,
-    uploadedNames,
-    cleanup: () => cleanupGeminiFiles(uploadedNames),
-  };
 }

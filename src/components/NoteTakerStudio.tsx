@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
   BookPlus,
@@ -48,9 +48,13 @@ export function NoteTakerStudio({
     new Date().toISOString().slice(0, 10)
   );
   const [noteFiles, setNoteFiles] = useState<File[]>([]);
+  const [noteInputKey, setNoteInputKey] = useState(0);
   const [ingestingNote, setIngestingNote] = useState(false);
   const [noteProgress, setNoteProgress] = useState<string>("");
+  const [processingDrafts, setProcessingDrafts] = useState<Record<string, string>>({});
   const [activeDraft, setActiveDraft] = useState<Lecture | null>(null);
+  const activeDraftRef = useRef<Lecture | null>(null);
+  activeDraftRef.current = activeDraft;
   const [savingDraft, setSavingDraft] = useState(false);
   const [publishingDraft, setPublishingDraft] = useState(false);
   const [noteMessage, setNoteMessage] = useState<string>("");
@@ -60,8 +64,10 @@ export function NoteTakerStudio({
   const [pyqYear, setPyqYear] = useState<string>("");
   const [pyqExamType, setPyqExamType] = useState<string>("");
   const [pyqFiles, setPyqFiles] = useState<File[]>([]);
+  const [pyqInputKey, setPyqInputKey] = useState(0);
   const [ingestingPyq, setIngestingPyq] = useState(false);
   const [pyqProgress, setPyqProgress] = useState<string>("");
+  const [pyqQueueJobs, setPyqQueueJobs] = useState<Record<string, string>>({});
   const [pyqResult, setPyqResult] = useState<{
     subjectName: string;
     year: number;
@@ -72,6 +78,58 @@ export function NoteTakerStudio({
 
   const [errorMsg, setErrorMsg] = useState<string>("");
 
+  const pollDraftInBackground = async (params: {
+    interactionId: string;
+    lectureId: string;
+    geminiFileNames: string[];
+  }) => {
+    try {
+      const done = await pollUntilCompleted<{
+        status?: string;
+        lecture?: Lecture;
+      }>(
+        "/api/notes/ingest/status",
+        params,
+        (secs) =>
+          setProcessingDrafts((prev) => ({
+            ...prev,
+            [params.lectureId]: `AI reading notes in background (${secs}s)...`,
+          }))
+      );
+
+      setProcessingDrafts((prev) => {
+        const next = { ...prev };
+        delete next[params.lectureId];
+        return next;
+      });
+
+      if (done.lecture) {
+        const finalized = done.lecture;
+        setDrafts((prev) =>
+          prev.some((d) => d.id === finalized.id)
+            ? prev.map((d) => (d.id === finalized.id ? finalized : d))
+            : [finalized, ...prev]
+        );
+        if (!activeDraftRef.current) {
+          setActiveDraft(finalized);
+        }
+        setNoteMessage(
+          `AI draft ready: "${finalized.title}". Review below and click Publish when ready.`
+        );
+      }
+    } catch (err) {
+      setProcessingDrafts((prev) => {
+        const next = { ...prev };
+        delete next[params.lectureId];
+        return next;
+      });
+      setDrafts((prev) => prev.filter((d) => d.id !== params.lectureId));
+      setErrorMsg(
+        err instanceof Error ? err.message : "Background note processing failed"
+      );
+    }
+  };
+
   const handleIngestNote = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!noteSubjectId || noteFiles.length === 0) return;
@@ -79,12 +137,12 @@ export function NoteTakerStudio({
     setErrorMsg("");
     setNoteMessage("");
     setIngestingNote(true);
-    setNoteProgress("Uploading files to storage...");
+    setNoteProgress("Compressing & uploading files...");
 
     try {
       const uploadedFiles = await uploadFilesDirect("notes-media", noteFiles);
 
-      setNoteProgress("Starting Gemini Vision job...");
+      setNoteProgress("Queueing AI draft job...");
       const res = await fetch("/api/notes/ingest", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -95,7 +153,7 @@ export function NoteTakerStudio({
         }),
       });
 
-      let data = await readJsonResponse<{
+      const data = await readJsonResponse<{
         status?: string;
         interactionId?: string;
         lectureId?: string;
@@ -103,33 +161,59 @@ export function NoteTakerStudio({
         lecture?: Lecture;
       }>(res);
 
+      // Clear upload form immediately so the next upload can be queued right away
+      setNoteFiles([]);
+      setNoteInputKey((k) => k + 1);
+      setIngestingNote(false);
+      setNoteProgress("");
+
       if (data.status === "processing" && data.interactionId && data.lectureId) {
-        setNoteProgress("Reading handwritten notes in background...");
-        data = await pollUntilCompleted(
-          "/api/notes/ingest/status",
-          {
-            interactionId: data.interactionId,
-            lectureId: data.lectureId,
-            geminiFileNames: data.geminiFileNames ?? [],
-          },
-          (secs) =>
-            setNoteProgress(`Reading handwritten notes with Gemini AI (${secs}s)...`)
+        const placeholder: Lecture = {
+          id: data.lectureId,
+          subject_id: noteSubjectId,
+          unit_id: null,
+          uploaded_by: profile.id,
+          lecture_date: lectureDate,
+          title: "Processing handwritten notes...",
+          summary_md: "",
+          transcript_md: "",
+          key_formulas: [],
+          diagram_descriptions: [],
+          status: "draft",
+          published_at: null,
+          created_at: new Date().toISOString(),
+        };
+
+        setDrafts((prev) => [placeholder, ...prev]);
+        setProcessingDrafts((prev) => ({
+          ...prev,
+          [data.lectureId!]: "Queued — Gemini AI reading notes...",
+        }));
+        setNoteMessage(
+          "Files uploaded! AI is generating the draft in the background — you can queue another lecture now."
         );
+
+        void pollDraftInBackground({
+          interactionId: data.interactionId,
+          lectureId: data.lectureId,
+          geminiFileNames: data.geminiFileNames ?? [],
+        });
+        return;
       }
 
       if (!data.lecture) {
         throw new Error("Failed to process handwritten notes");
       }
 
-      setActiveDraft(data.lecture);
       setDrafts((prev) => [data.lecture!, ...prev]);
-      setNoteFiles([]);
+      if (!activeDraftRef.current) {
+        setActiveDraft(data.lecture);
+      }
       setNoteMessage(
         "AI draft generated! Review/fix any handwriting typos below, then click Publish."
       );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Upload failed");
-    } finally {
       setIngestingNote(false);
       setNoteProgress("");
     }
@@ -201,18 +285,81 @@ export function NoteTakerStudio({
     }
   };
 
+  const pollPyqInBackground = async (params: {
+    jobId: string;
+    label: string;
+    interactionId: string;
+    uploadedFiles: unknown[];
+    overrideSubjectId: string | null;
+    overrideYear: number | null;
+    overrideExamType: string | null;
+    geminiFileNames: string[];
+  }) => {
+    try {
+      const done = await pollUntilCompleted<{
+        status?: string;
+        paper?: { year: number };
+        subject?: { code: string; name: string };
+        stats?: {
+          totalQuestions: number;
+          matchedRepeated: number;
+          newClusters: number;
+        };
+      }>(
+        "/api/pyqs/ingest/status",
+        {
+          interactionId: params.interactionId,
+          uploadedFiles: params.uploadedFiles,
+          overrideSubjectId: params.overrideSubjectId,
+          overrideYear: params.overrideYear,
+          overrideExamType: params.overrideExamType,
+          geminiFileNames: params.geminiFileNames,
+        },
+        (secs) =>
+          setPyqQueueJobs((prev) => ({
+            ...prev,
+            [params.jobId]: `${params.label} — extracting & clustering (${secs}s)...`,
+          }))
+      );
+
+      setPyqQueueJobs((prev) => {
+        const next = { ...prev };
+        delete next[params.jobId];
+        return next;
+      });
+
+      if (done.stats) {
+        setPyqResult({
+          subjectName: `${done.subject?.code ?? ""} ${done.subject?.name ?? ""}`,
+          year: done.paper?.year ?? new Date().getFullYear(),
+          totalQuestions: done.stats.totalQuestions,
+          matchedRepeated: done.stats.matchedRepeated,
+          newClusters: done.stats.newClusters,
+        });
+      }
+    } catch (err) {
+      setPyqQueueJobs((prev) => {
+        const next = { ...prev };
+        delete next[params.jobId];
+        return next;
+      });
+      setErrorMsg(err instanceof Error ? err.message : "PYQ processing failed");
+    }
+  };
+
   const handleIngestPyq = async (e: React.FormEvent) => {
     e.preventDefault();
     if (pyqFiles.length === 0) return;
     setErrorMsg("");
     setPyqResult(null);
     setIngestingPyq(true);
-    setPyqProgress("Uploading PYQ files to storage...");
+    setPyqProgress("Compressing & uploading PYQ files...");
+    const label = pyqFiles[0]?.name ?? "PYQ Paper";
 
     try {
       const uploadedFiles = await uploadFilesDirect("pyq-pdfs", pyqFiles);
 
-      setPyqProgress("Starting Gemini PYQ extraction...");
+      setPyqProgress("Queueing Gemini PYQ extraction...");
       const res = await fetch("/api/pyqs/ingest", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -223,7 +370,7 @@ export function NoteTakerStudio({
           uploadedFiles,
         }),
       });
-      let data = await readJsonResponse<{
+      const data = await readJsonResponse<{
         status?: string;
         interactionId?: string;
         uploadedFiles?: unknown[];
@@ -240,30 +387,34 @@ export function NoteTakerStudio({
         };
       }>(res);
 
+      setPyqFiles([]);
+      setPyqInputKey((k) => k + 1);
+      setIngestingPyq(false);
+      setPyqProgress("");
+
       if (data.status === "processing" && data.interactionId) {
-        setPyqProgress("Extracting & clustering PYQs in background...");
-        data = await pollUntilCompleted(
-          "/api/pyqs/ingest/status",
-          {
-            interactionId: data.interactionId,
-            uploadedFiles: data.uploadedFiles ?? uploadedFiles,
-            overrideSubjectId: data.overrideSubjectId ?? null,
-            overrideYear: data.overrideYear ?? null,
-            overrideExamType: data.overrideExamType ?? null,
-            geminiFileNames: data.geminiFileNames ?? [],
-          },
-          (secs) =>
-            setPyqProgress(
-              `Extracting, sorting & clustering questions (${secs}s)...`
-            )
-        );
+        const jobId = data.interactionId;
+        setPyqQueueJobs((prev) => ({
+          ...prev,
+          [jobId]: `${label} — extracting & clustering in background...`,
+        }));
+        void pollPyqInBackground({
+          jobId,
+          label,
+          interactionId: data.interactionId,
+          uploadedFiles: data.uploadedFiles ?? uploadedFiles,
+          overrideSubjectId: data.overrideSubjectId ?? null,
+          overrideYear: data.overrideYear ?? null,
+          overrideExamType: data.overrideExamType ?? null,
+          geminiFileNames: data.geminiFileNames ?? [],
+        });
+        return;
       }
 
       if (!data.stats) {
         throw new Error("PYQ ingestion failed");
       }
 
-      setPyqFiles([]);
       setPyqResult({
         subjectName: `${data.subject?.code ?? ""} ${data.subject?.name ?? ""}`,
         year: data.paper?.year ?? new Date().getFullYear(),
@@ -273,7 +424,6 @@ export function NoteTakerStudio({
       });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "PYQ upload failed");
-    } finally {
       setIngestingPyq(false);
       setPyqProgress("");
     }
@@ -426,6 +576,7 @@ export function NoteTakerStudio({
                       Photos or PDF (multiple pages OK)
                     </label>
                     <input
+                      key={noteInputKey}
                       type="file"
                       multiple
                       accept="image/*,application/pdf"
@@ -459,34 +610,49 @@ export function NoteTakerStudio({
               </form>
             )}
 
-            {/* Pending Drafts List */}
-            {drafts.length > 0 && !activeDraft && (
+            {/* Pending Drafts & Background Queue */}
+            {drafts.length > 0 && (
               <div className="rounded-2xl border border-[#e5e2d9] bg-white p-5 space-y-3">
                 <h3 className="text-sm font-semibold text-[#1f1e1b]">
-                  Pending Drafts Waiting for Review ({drafts.length})
+                  Pending Drafts &amp; Background Queue ({drafts.length})
                 </h3>
                 <div className="space-y-2">
-                  {drafts.map((d) => (
-                    <div
-                      key={d.id}
-                      className="flex items-center justify-between rounded-xl border border-[#e5e2d9] bg-[#faf9f5] px-4 py-3"
-                    >
-                      <div>
-                        <p className="text-sm font-medium text-[#1f1e1b]">
-                          {d.title}
-                        </p>
-                        <p className="text-xs text-[#636058]">
-                          {d.lecture_date}
-                        </p>
-                      </div>
-                      <button
-                        onClick={() => openExistingDraft(d.id)}
-                        className="rounded-lg bg-[#f7eae4] px-3 py-1.5 text-xs font-semibold text-[#c96442] hover:bg-[#c96442] hover:text-white transition-colors cursor-pointer"
+                  {drafts.map((d) => {
+                    const jobStatus = processingDrafts[d.id];
+                    const isOpen = activeDraft?.id === d.id;
+                    return (
+                      <div
+                        key={d.id}
+                        className={`flex items-center justify-between gap-3 rounded-xl border px-4 py-3 ${
+                          isOpen
+                            ? "border-[#c96442]/60 bg-[#fdf7f4]"
+                            : "border-[#e5e2d9] bg-[#faf9f5]"
+                        }`}
                       >
-                        Review & Publish
-                      </button>
-                    </div>
-                  ))}
+                        <div className="min-w-0">
+                          <p className="text-sm font-medium text-[#1f1e1b] truncate">
+                            {d.title}
+                          </p>
+                          <p className="text-xs text-[#636058]">
+                            {d.lecture_date}
+                          </p>
+                        </div>
+                        {jobStatus ? (
+                          <span className="inline-flex items-center gap-1.5 rounded-lg bg-amber-50 border border-amber-200 px-3 py-1.5 text-xs font-medium text-amber-800 shrink-0">
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            {jobStatus}
+                          </span>
+                        ) : (
+                          <button
+                            onClick={() => openExistingDraft(d.id)}
+                            className="rounded-lg bg-[#f7eae4] px-3 py-1.5 text-xs font-semibold text-[#c96442] hover:bg-[#c96442] hover:text-white transition-colors cursor-pointer shrink-0"
+                          >
+                            {isOpen ? "Editing" : "Review & Publish"}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             )}
@@ -714,6 +880,7 @@ export function NoteTakerStudio({
                   PYQ PDF or Question Paper Photos
                 </label>
                 <input
+                  key={pyqInputKey}
                   type="file"
                   multiple
                   accept="application/pdf,image/*"
@@ -741,6 +908,20 @@ export function NoteTakerStudio({
                 )}
               </button>
             </form>
+
+            {Object.entries(pyqQueueJobs).length > 0 && (
+              <div className="rounded-2xl border border-amber-200 bg-amber-50 p-4 space-y-2">
+                {Object.entries(pyqQueueJobs).map(([jobId, statusText]) => (
+                  <div
+                    key={jobId}
+                    className="flex items-center gap-2 text-xs font-medium text-amber-900"
+                  >
+                    <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                    <span>{statusText}</span>
+                  </div>
+                ))}
+              </div>
+            )}
 
             {pyqResult && (
               <div className="rounded-2xl border border-emerald-200 bg-emerald-50 p-5 space-y-2 text-sm text-emerald-900">

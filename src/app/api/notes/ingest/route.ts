@@ -114,37 +114,44 @@ export async function POST(request: Request) {
     );
   }
 
-  for (let i = 0; i < mediaFiles.length; i++) {
-    const item = mediaFiles[i];
-    const safeName = item.fileName.replace(/[^a-zA-Z0-9._-]/g, "_");
-    const storagePath = `${subject.code}/${lecture.id}/${i + 1}-${safeName}`;
+  const movedAssets = await Promise.all(
+    mediaFiles.map(async (item, i) => {
+      const safeName = item.fileName.replace(/[^a-zA-Z0-9._-]/g, "_");
+      const storagePath = `${subject.code}/${lecture.id}/${i + 1}-${safeName}`;
 
-    let storedOk = false;
-    if (item.storagePath) {
-      const { error: moveErr } = await admin.storage
-        .from("notes-media")
-        .move(item.storagePath, storagePath);
-      storedOk = !moveErr;
-    }
-    if (!storedOk) {
-      const { error: uploadErr } = await admin.storage
-        .from("notes-media")
-        .upload(storagePath, item.buffer, {
-          contentType: item.mimeType,
-          upsert: true,
-        });
-      storedOk = !uploadErr;
-    }
+      let storedOk = false;
+      if (item.storagePath) {
+        const { error: moveErr } = await admin.storage
+          .from("notes-media")
+          .move(item.storagePath, storagePath);
+        storedOk = !moveErr;
+      }
+      if (!storedOk) {
+        const { error: uploadErr } = await admin.storage
+          .from("notes-media")
+          .upload(storagePath, item.buffer, {
+            contentType: item.mimeType,
+            upsert: true,
+          });
+        storedOk = !uploadErr;
+      }
 
-    if (storedOk) {
-      await admin.from("lecture_assets").insert({
+      if (!storedOk) return null;
+      return {
         lecture_id: lecture.id,
         storage_path: storagePath,
         mime_type: item.mimeType,
         file_name: item.fileName,
         page_order: i + 1,
-      });
-    }
+      };
+    })
+  );
+
+  const assetRows = movedAssets.filter(
+    (row): row is NonNullable<typeof row> => row !== null
+  );
+  if (assetRows.length > 0) {
+    await admin.from("lecture_assets").insert(assetRows);
   }
 
   try {

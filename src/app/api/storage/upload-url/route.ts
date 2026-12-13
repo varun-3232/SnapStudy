@@ -13,7 +13,8 @@ export async function POST(request: Request) {
     files?: { fileName?: string; mimeType?: string; size?: number }[];
   };
 
-  if (!body.bucket || !ALLOWED_BUCKETS.has(body.bucket)) {
+  const bucket = body.bucket;
+  if (!bucket || !ALLOWED_BUCKETS.has(bucket)) {
     return Response.json({ error: "Invalid storage bucket" }, { status: 400 });
   }
 
@@ -38,37 +39,35 @@ export async function POST(request: Request) {
 
   const admin = createAdminSupabase();
   const timestamp = Date.now();
-  const uploads: {
-    path: string;
-    token: string;
-    fileName: string;
-    mimeType: string;
-  }[] = [];
 
-  for (let i = 0; i < files.length; i++) {
-    const f = files[i];
-    const fileName = f.fileName || `upload-${i + 1}`;
-    const mimeType = f.mimeType || "application/octet-stream";
-    const safeName = fileName.replace(/[^a-zA-Z0-9._-]/g, "_");
-    const path = `staging/${auth.profile.id}/${timestamp}-${i + 1}-${safeName}`;
+  const uploads = await Promise.all(
+    files.map(async (f, i) => {
+      const fileName = f.fileName || `upload-${i + 1}`;
+      const mimeType = f.mimeType || "application/octet-stream";
+      const safeName = fileName.replace(/[^a-zA-Z0-9._-]/g, "_");
+      const path = `staging/${auth.profile.id}/${timestamp}-${i + 1}-${safeName}`;
 
-    const { data, error } = await admin.storage
-      .from(body.bucket)
-      .createSignedUploadUrl(path);
+      const { data, error } = await admin.storage
+        .from(bucket)
+        .createSignedUploadUrl(path);
 
-    if (error || !data) {
-      return Response.json(
-        { error: error?.message ?? "Failed to create upload URL" },
-        { status: 500 }
-      );
-    }
+      if (error || !data) {
+        throw new Error(error?.message ?? "Failed to create upload URL");
+      }
 
-    uploads.push({
-      path: data.path,
-      token: data.token,
-      fileName,
-      mimeType,
-    });
+      return {
+        path: data.path,
+        token: data.token,
+        fileName,
+        mimeType,
+      };
+    })
+  ).catch((err) => {
+    return err instanceof Error ? err : new Error("Failed to create upload URLs");
+  });
+
+  if (uploads instanceof Error) {
+    return Response.json({ error: uploads.message }, { status: 500 });
   }
 
   return Response.json({ uploads });

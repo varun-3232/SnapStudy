@@ -1,11 +1,11 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
-  GEMINI_CHAT_MODEL,
   GEMINI_FAST_MODEL,
   embedText,
   getGeminiClient,
   parseStructuredOutput,
 } from "./client";
+import { mapWithConcurrency } from "@/lib/async";
 import { cleanupGeminiFiles, prepareGeminiMediaParts } from "./media";
 import { createAdminSupabase } from "@/lib/supabase/admin";
 import type { Subject, SyllabusUnit } from "@/types/database";
@@ -68,7 +68,7 @@ Instructions:
 
   try {
     const interaction = await ai.interactions.create({
-      model: GEMINI_CHAT_MODEL,
+      model: GEMINI_FAST_MODEL,
       input: [{ type: "text", text: prompt }, ...mediaParts],
       background: true,
       store: true,
@@ -284,127 +284,174 @@ export async function storeAndClusterPyqQuestions(params: {
   questions: ExtractedPyqQuestion[];
   unitMap: Map<number, string>;
 }): Promise<{ totalQuestions: number; matchedRepeated: number; newClusters: number }> {
-  const admin = createAdminSupabase();
-  let matchedRepeated = 0;
-  let newClusters = 0;
+  if (params.questions.length === 0) {
+    return { totalQuestions: 0, matchedRepeated: 0, newClusters: 0 };
+  }
 
-  // Compute embeddings in parallel to stay well within serverless function limits
-  const embeddings = await Promise.all(
-    params.questions.map((q) => embedText(`${q.topic_tag}: ${q.raw_question_text}`))
+  const admin = createAdminSupabase();
+
+  // Compute embeddings, vector candidate lookups, and LLM match checks concurrently (batches of 5)
+  const analyzed = await mapWithConcurrency(
+    params.questions,
+    5,
+    async (q, idx) => {
+      const embedding = await embedText(
+        `${q.topic_tag}: ${q.raw_question_text}`
+      );
+      const unitId = q.unit_number
+        ? params.unitMap.get(q.unit_number) ?? null
+        : null;
+
+      const { data: candidates } = await admin.rpc("match_question_clusters", {
+        query_embedding: embedding,
+        filter_subject_id: params.subjectId,
+        match_threshold: 0.78,
+        match_count: 3,
+      });
+
+      const matchedId = await verifyClusterMatch(
+        q.raw_question_text,
+        (candidates as CandidateCluster[]) ?? []
+      );
+
+      return { idx, q, embedding, unitId, matchedId };
+    }
   );
 
-  for (let idx = 0; idx < params.questions.length; idx++) {
-    const q = params.questions[idx];
-    const embedding = embeddings[idx];
-    const unitId = q.unit_number ? params.unitMap.get(q.unit_number) ?? null : null;
+  const matchedItems = analyzed.filter((item) => item.matchedId !== null);
+  const unmatchedItems = analyzed.filter((item) => item.matchedId === null);
 
-    const { data: candidates } = await admin.rpc("match_question_clusters", {
-      query_embedding: embedding,
-      filter_subject_id: params.subjectId,
-      match_threshold: 0.78,
-      match_count: 3,
-    });
+  // Batch-update matched clusters (grouping if multiple questions hit the same cluster)
+  const uniqueMatchedIds = Array.from(
+    new Set(matchedItems.map((item) => item.matchedId!))
+  );
+  if (uniqueMatchedIds.length > 0) {
+    const { data: existingRows } = await admin
+      .from("question_clusters")
+      .select("id, frequency_count, years_appeared, avg_marks")
+      .in("id", uniqueMatchedIds);
 
-    const matchedId = await verifyClusterMatch(
-      q.raw_question_text,
-      (candidates as CandidateCluster[]) ?? []
+    const existingMap = new Map(
+      (existingRows ?? []).map((row) => [row.id as string, row])
     );
+    const groupedByCluster = new Map<string, typeof matchedItems>();
+    for (const item of matchedItems) {
+      const cid = item.matchedId!;
+      const list = groupedByCluster.get(cid) ?? [];
+      list.push(item);
+      groupedByCluster.set(cid, list);
+    }
 
-    let clusterId: string;
+    await Promise.all(
+      Array.from(groupedByCluster.entries()).map(async ([cid, items]) => {
+        const existing = existingMap.get(cid);
+        if (!existing) return;
 
-    if (matchedId) {
-      matchedRepeated += 1;
-      clusterId = matchedId;
+        let freq = Number(existing.frequency_count ?? 1);
+        let avgMarks: number | null =
+          existing.avg_marks != null ? Number(existing.avg_marks) : null;
 
-      const { data: existing } = await admin
-        .from("question_clusters")
-        .select("frequency_count, years_appeared, avg_marks")
-        .eq("id", matchedId)
-        .single();
-
-      if (existing) {
-        const nextFreq = (existing.frequency_count ?? 1) + 1;
-        const yearsSet = new Set<number>([
-          ...(existing.years_appeared ?? []),
-          params.year,
-        ]);
-        const nextYears = Array.from(yearsSet).sort((a, b) => a - b);
-
-        let nextAvgMarks = existing.avg_marks;
-        if (q.marks != null) {
-          nextAvgMarks =
-            existing.avg_marks != null
-              ? Number(
-                  (
-                    (Number(existing.avg_marks) * (nextFreq - 1) + q.marks) /
-                    nextFreq
-                  ).toFixed(2)
-                )
-              : q.marks;
+        for (const item of items) {
+          freq += 1;
+          if (item.q.marks != null) {
+            avgMarks =
+              avgMarks != null
+                ? Number(
+                    ((avgMarks * (freq - 1) + item.q.marks) / freq).toFixed(2)
+                  )
+                : item.q.marks;
+          }
         }
+
+        const nextYears = Array.from(
+          new Set<number>([...(existing.years_appeared ?? []), params.year])
+        ).sort((a, b) => a - b);
 
         await admin
           .from("question_clusters")
           .update({
-            frequency_count: nextFreq,
+            frequency_count: freq,
             years_appeared: nextYears,
-            avg_marks: nextAvgMarks,
+            avg_marks: avgMarks,
             updated_at: new Date().toISOString(),
           })
-          .eq("id", matchedId);
-      }
-    } else {
-      newClusters += 1;
-      const { data: createdCluster, error: clusterErr } = await admin
-        .from("question_clusters")
-        .insert({
+          .eq("id", cid);
+      })
+    );
+  }
+
+  // Batch-insert all new question clusters in one roundtrip
+  const clusterIdByIdx = new Map<number, string>();
+  for (const item of matchedItems) {
+    clusterIdByIdx.set(item.idx, item.matchedId!);
+  }
+
+  if (unmatchedItems.length > 0) {
+    const { data: createdClusters, error: clusterErr } = await admin
+      .from("question_clusters")
+      .insert(
+        unmatchedItems.map((item) => ({
           subject_id: params.subjectId,
-          unit_id: unitId,
-          canonical_question: q.raw_question_text,
-          topic_tag: q.topic_tag,
+          unit_id: item.unitId,
+          canonical_question: item.q.raw_question_text,
+          topic_tag: item.q.topic_tag,
           frequency_count: 1,
           years_appeared: [params.year],
-          avg_marks: q.marks,
-          embedding,
-        })
-        .select("id")
-        .single();
+          avg_marks: item.q.marks,
+          embedding: item.embedding,
+        }))
+      )
+      .select("id");
 
-      if (clusterErr || !createdCluster) {
-        throw new Error(`Failed to create question cluster: ${clusterErr?.message}`);
-      }
-      clusterId = createdCluster.id;
+    if (
+      clusterErr ||
+      !createdClusters ||
+      createdClusters.length !== unmatchedItems.length
+    ) {
+      throw new Error(
+        `Failed to create question clusters: ${clusterErr?.message ?? "mismatch"}`
+      );
     }
 
-    await admin.from("pyq_questions").insert({
-      paper_id: params.paperId,
-      cluster_id: clusterId,
-      question_number: q.question_number,
-      raw_question_text: q.raw_question_text,
-      marks: q.marks,
-      has_diagram: q.has_diagram,
-    });
-
-    await admin.from("document_chunks").insert({
-      source_type: "pyq",
-      source_id: params.paperId,
-      subject_id: params.subjectId,
-      unit_id: unitId,
-      content: `[PYQ ${params.year} ${params.examType.toUpperCase()} - ${q.topic_tag}] Q${q.question_number}${q.marks ? ` (${q.marks} marks)` : ""}: ${q.raw_question_text}`,
-      metadata: {
-        subject_name: params.subjectName,
-        year: params.year,
-        exam_type: params.examType,
-        topic_tag: q.topic_tag,
-        cluster_id: clusterId,
-      },
-      embedding,
+    unmatchedItems.forEach((item, i) => {
+      clusterIdByIdx.set(item.idx, createdClusters[i].id as string);
     });
   }
 
+  // Batch-insert pyq_questions and document_chunks in parallel
+  const questionRows = analyzed.map(({ idx, q }) => ({
+    paper_id: params.paperId,
+    cluster_id: clusterIdByIdx.get(idx)!,
+    question_number: q.question_number,
+    raw_question_text: q.raw_question_text,
+    marks: q.marks,
+    has_diagram: q.has_diagram,
+  }));
+
+  const chunkRows = analyzed.map(({ idx, q, unitId, embedding }) => ({
+    source_type: "pyq" as const,
+    source_id: params.paperId,
+    subject_id: params.subjectId,
+    unit_id: unitId,
+    content: `[PYQ ${params.year} ${params.examType.toUpperCase()} - ${q.topic_tag}] Q${q.question_number}${q.marks ? ` (${q.marks} marks)` : ""}: ${q.raw_question_text}`,
+    metadata: {
+      subject_name: params.subjectName,
+      year: params.year,
+      exam_type: params.examType,
+      topic_tag: q.topic_tag,
+      cluster_id: clusterIdByIdx.get(idx)!,
+    },
+    embedding,
+  }));
+
+  await Promise.all([
+    admin.from("pyq_questions").insert(questionRows),
+    admin.from("document_chunks").insert(chunkRows),
+  ]);
+
   return {
     totalQuestions: params.questions.length,
-    matchedRepeated,
-    newClusters,
+    matchedRepeated: matchedItems.length,
+    newClusters: unmatchedItems.length,
   };
 }
