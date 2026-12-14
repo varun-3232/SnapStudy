@@ -13,6 +13,7 @@
     "@google/genai": "^3.8.0",
     "@supabase/ssr": "^0.6.1",
     "@supabase/supabase-js": "^2.49.4",
+    "@vercel/analytics": "^2.0.1",
     "katex": "^0.16.22",
     "lucide-react": "^0.511.0",
     "next": "^15.3.2",
