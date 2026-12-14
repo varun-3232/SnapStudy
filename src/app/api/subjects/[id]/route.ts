@@ -74,50 +74,65 @@ export async function PATCH(
       }
     }
 
-    const syncedUnits: {
+    const toUpdate = submittedUnits.filter((u) => Boolean(u.id));
+    const toInsert = submittedUnits.filter((u) => !u.id);
+
+    const syncRes = await Promise.all([
+      Promise.all(
+        toUpdate.map(async (unit) => {
+          const cleanedTopics = unit.topics.map((t) => t.trim()).filter(Boolean);
+          const { data: updatedUnit, error: uErr } = await admin
+            .from("syllabus_units")
+            .update({
+              unit_number: unit.unit_number,
+              title: unit.title.trim(),
+              topics: cleanedTopics,
+            })
+            .eq("id", unit.id!)
+            .eq("subject_id", id)
+            .select("*")
+            .single();
+          if (uErr) throw new Error(uErr.message);
+          return updatedUnit;
+        })
+      ),
+      toInsert.length > 0
+        ? admin
+            .from("syllabus_units")
+            .insert(
+              toInsert.map((unit) => ({
+                subject_id: id,
+                unit_number: unit.unit_number,
+                title: unit.title.trim(),
+                topics: unit.topics.map((t) => t.trim()).filter(Boolean),
+              }))
+            )
+            .select("*")
+        : Promise.resolve({ data: [], error: null }),
+    ]).catch((err) =>
+      err instanceof Error ? err : new Error("Failed to sync units")
+    );
+
+    if (syncRes instanceof Error) {
+      return Response.json({ error: syncRes.message }, { status: 500 });
+    }
+    const [updatedResults, insertedResult] = syncRes;
+    if (insertedResult.error) {
+      return Response.json(
+        { error: insertedResult.error.message },
+        { status: 500 }
+      );
+    }
+
+    const syncedUnits = [
+      ...updatedResults.filter(Boolean),
+      ...(insertedResult.data ?? []),
+    ] as {
       id: string;
       unit_number: number;
       title: string;
       topics: string[] | null;
-    }[] = [];
-
-    for (const unit of submittedUnits) {
-      const cleanedTopics = unit.topics.map((t) => t.trim()).filter(Boolean);
-      if (unit.id) {
-        const { data: updatedUnit, error: uErr } = await admin
-          .from("syllabus_units")
-          .update({
-            unit_number: unit.unit_number,
-            title: unit.title.trim(),
-            topics: cleanedTopics,
-          })
-          .eq("id", unit.id)
-          .eq("subject_id", id)
-          .select("*")
-          .single();
-
-        if (uErr) {
-          return Response.json({ error: uErr.message }, { status: 500 });
-        }
-        if (updatedUnit) syncedUnits.push(updatedUnit);
-      } else {
-        const { data: insertedUnit, error: iErr } = await admin
-          .from("syllabus_units")
-          .insert({
-            subject_id: id,
-            unit_number: unit.unit_number,
-            title: unit.title.trim(),
-            topics: cleanedTopics,
-          })
-          .select("*")
-          .single();
-
-        if (iErr) {
-          return Response.json({ error: iErr.message }, { status: 500 });
-        }
-        if (insertedUnit) syncedUnits.push(insertedUnit);
-      }
-    }
+    }[];
 
     await indexSyllabusUnits(admin, subject, syncedUnits);
   }

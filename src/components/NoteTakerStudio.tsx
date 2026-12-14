@@ -53,6 +53,7 @@ export function NoteTakerStudio({
   const [noteProgress, setNoteProgress] = useState<string>("");
   const [processingDrafts, setProcessingDrafts] = useState<Record<string, string>>({});
   const [activeDraft, setActiveDraft] = useState<Lecture | null>(null);
+  const [openingDraftId, setOpeningDraftId] = useState<string | null>(null);
   const activeDraftRef = useRef<Lecture | null>(null);
   activeDraftRef.current = activeDraft;
   const [savingDraft, setSavingDraft] = useState(false);
@@ -221,10 +222,15 @@ export function NoteTakerStudio({
 
   const openExistingDraft = async (draftId: string) => {
     setErrorMsg("");
-    const res = await fetch(`/api/notes/${draftId}`);
-    if (res.ok) {
-      const data = (await res.json()) as { lecture: Lecture };
+    setOpeningDraftId(draftId);
+    try {
+      const res = await fetch(`/api/notes/${draftId}`);
+      const data = await readJsonResponse<{ lecture: Lecture }>(res);
       setActiveDraft(data.lecture);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to open draft");
+    } finally {
+      setOpeningDraftId(null);
     }
   };
 
@@ -645,9 +651,17 @@ export function NoteTakerStudio({
                         ) : (
                           <button
                             onClick={() => openExistingDraft(d.id)}
-                            className="rounded-lg bg-[#f7eae4] px-3 py-1.5 text-xs font-semibold text-[#c96442] hover:bg-[#c96442] hover:text-white transition-colors cursor-pointer shrink-0"
+                            disabled={openingDraftId === d.id}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-[#f7eae4] px-3 py-1.5 text-xs font-semibold text-[#c96442] hover:bg-[#c96442] hover:text-white disabled:opacity-60 transition-colors cursor-pointer shrink-0"
                           >
-                            {isOpen ? "Editing" : "Review & Publish"}
+                            {openingDraftId === d.id && (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            )}
+                            {isOpen
+                              ? "Editing"
+                              : openingDraftId === d.id
+                                ? "Opening..."
+                                : "Review & Publish"}
                           </button>
                         )}
                       </div>

@@ -41,6 +41,7 @@ export function ChatWorkspace({
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [subjectId, setSubjectId] = useState<string>(initialSubjectId);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [loadingSession, setLoadingSession] = useState(false);
   const [input, setInput] = useState<string>(initialPrompt);
   const [streaming, setStreaming] = useState(false);
   const [activeCitation, setActiveCitation] = useState<ChatCitation | null>(null);
@@ -54,10 +55,15 @@ export function ChatWorkspace({
   const loadSession = async (sessionId: string) => {
     setActiveSessionId(sessionId);
     setActiveCitation(null);
-    const res = await fetch(`/api/chat?sessionId=${encodeURIComponent(sessionId)}`);
-    if (res.ok) {
-      const data = (await res.json()) as { messages: ChatMessage[] };
-      setMessages(data.messages);
+    setLoadingSession(true);
+    try {
+      const res = await fetch(`/api/chat?sessionId=${encodeURIComponent(sessionId)}`);
+      if (res.ok) {
+        const data = (await res.json()) as { messages: ChatMessage[] };
+        setMessages(data.messages);
+      }
+    } finally {
+      setLoadingSession(false);
     }
   };
 
@@ -135,14 +141,22 @@ export function ChatWorkspace({
 
           if (payload.type === "meta") {
             if (payload.sessionId && !activeSessionId) {
-              setActiveSessionId(payload.sessionId);
-              const sessRes = await fetch("/api/chat/sessions");
-              if (sessRes.ok) {
-                const sessData = (await sessRes.json()) as {
-                  sessions: ChatSession[];
-                };
-                setSessions(sessData.sessions);
-              }
+              const newSessionId = payload.sessionId;
+              const autoTitle =
+                trimmed.length > 52 ? `${trimmed.slice(0, 52)}...` : trimmed;
+              const nowIso = new Date().toISOString();
+              setActiveSessionId(newSessionId);
+              setSessions((prev) => [
+                {
+                  id: newSessionId,
+                  user_id: profile.id,
+                  subject_id: subjectId || null,
+                  title: autoTitle,
+                  created_at: nowIso,
+                  updated_at: nowIso,
+                },
+                ...prev.filter((s) => s.id !== newSessionId),
+              ]);
             }
             if (payload.citations) {
               setMessages((prev) =>
@@ -225,7 +239,12 @@ export function ChatWorkspace({
           {/* Message Feed */}
           <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-6">
             <div className="mx-auto max-w-3xl space-y-6">
-              {messages.length === 0 ? (
+              {loadingSession ? (
+                <div className="py-16 flex items-center justify-center gap-2 text-sm text-[#636058]">
+                  <Loader2 className="h-4 w-4 animate-spin text-[#c96442]" />
+                  <span>Loading chat history...</span>
+                </div>
+              ) : messages.length === 0 ? (
                 <div className="py-12 text-center">
                   <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-[#f7eae4] text-[#c96442]">
                     <Sparkles className="h-6 w-6" />

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import {
   ChevronDown,
@@ -13,40 +13,53 @@ import {
 } from "lucide-react";
 import { AppShell } from "./AppShell";
 import { MarkdownMath } from "./MarkdownMath";
+import type { ExamPrepData, HighYieldUnit, PyqPaperItem } from "@/lib/exam-prep";
 import type { Profile, QuestionCluster, Subject } from "@/types/database";
-
-interface HighYieldUnit {
-  unit_id: string;
-  unit_number: number;
-  title: string;
-  appearances: number;
-  totalMarks: number;
-}
-
-interface PyqPaperItem {
-  id: string;
-  year: number;
-  exam_type: string;
-  title: string;
-  subject?: { id: string; code: string; name: string };
-}
 
 interface ExamPrepDashboardProps {
   profile: Profile;
   subjects: Subject[];
+  initialSubjectId: string;
+  initialData: ExamPrepData;
 }
 
-export function ExamPrepDashboard({ profile, subjects }: ExamPrepDashboardProps) {
-  const [selectedSubjectId, setSelectedSubjectId] = useState<string>(
-    subjects[0]?.id ?? ""
+export function ExamPrepDashboard({
+  profile,
+  subjects,
+  initialSubjectId,
+  initialData,
+}: ExamPrepDashboardProps) {
+  const [selectedSubjectId, setSelectedSubjectId] =
+    useState<string>(initialSubjectId);
+  const [clusters, setClusters] = useState<QuestionCluster[]>(
+    initialData.clusters
   );
-  const [clusters, setClusters] = useState<QuestionCluster[]>([]);
-  const [papers, setPapers] = useState<PyqPaperItem[]>([]);
-  const [highYieldUnits, setHighYieldUnits] = useState<HighYieldUnit[]>([]);
+  const [papers, setPapers] = useState<PyqPaperItem[]>(initialData.papers);
+  const [highYieldUnits, setHighYieldUnits] = useState<HighYieldUnit[]>(
+    initialData.highYieldUnits
+  );
   const [loading, setLoading] = useState(false);
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const cacheRef = useRef<Map<string, ExamPrepData>>(
+    new Map([[initialSubjectId, initialData]])
+  );
+  const skipInitialFetchRef = useRef(true);
 
   useEffect(() => {
+    if (skipInitialFetchRef.current) {
+      skipInitialFetchRef.current = false;
+      return;
+    }
+
+    const cached = cacheRef.current.get(selectedSubjectId);
+    if (cached) {
+      setClusters(cached.clusters);
+      setPapers(cached.papers);
+      setHighYieldUnits(cached.highYieldUnits);
+      return;
+    }
+
+    let cancelled = false;
     const load = async () => {
       setLoading(true);
       try {
@@ -54,21 +67,21 @@ export function ExamPrepDashboard({ profile, subjects }: ExamPrepDashboardProps)
           ? `?subjectId=${encodeURIComponent(selectedSubjectId)}`
           : "";
         const res = await fetch(`/api/exam-prep${qs}`);
-        if (res.ok) {
-          const data = (await res.json()) as {
-            clusters: QuestionCluster[];
-            papers: PyqPaperItem[];
-            highYieldUnits: HighYieldUnit[];
-          };
+        if (res.ok && !cancelled) {
+          const data = (await res.json()) as ExamPrepData;
+          cacheRef.current.set(selectedSubjectId, data);
           setClusters(data.clusters);
           setPapers(data.papers);
           setHighYieldUnits(data.highYieldUnits);
         }
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     };
     load();
+    return () => {
+      cancelled = true;
+    };
   }, [selectedSubjectId]);
 
   const maxAppearances = Math.max(

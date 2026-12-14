@@ -1,3 +1,4 @@
+import { cache } from "react";
 import { redirect } from "next/navigation";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { createServerSupabase } from "./server";
@@ -41,19 +42,33 @@ export async function resolveEmailRole(
   };
 }
 
-export async function getCurrentProfile(): Promise<Profile | null> {
+export const getCurrentProfile = cache(async (): Promise<Profile | null> => {
   const supabase = await createServerSupabase();
+
+  // Parse local session cookie first (0ms) so getUser() and profile select can run in parallel.
   const {
-    data: { user },
-  } = await supabase.auth.getUser();
+    data: { session },
+  } = await supabase.auth.getSession();
 
-  if (!user) return null;
+  if (!session?.user) {
+    return null;
+  }
 
-  const { data: profile, error } = await supabase
-    .from("profiles")
-    .select("*")
-    .eq("id", user.id)
-    .maybeSingle();
+  const [
+    {
+      data: { user },
+    },
+    { data: profile, error },
+  ] = await Promise.all([
+    supabase.auth.getUser(),
+    supabase
+      .from("profiles")
+      .select("*")
+      .eq("id", session.user.id)
+      .maybeSingle(),
+  ]);
+
+  if (!user || user.id !== session.user.id) return null;
 
   if (error) {
     throw new Error(
@@ -97,7 +112,7 @@ export async function getCurrentProfile(): Promise<Profile | null> {
   }
 
   return (created as Profile) ?? null;
-}
+});
 
 export async function requireVerifiedPage(): Promise<Profile> {
   const profile = await getCurrentProfile();

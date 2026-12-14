@@ -1,12 +1,13 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import Image from "next/image";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
   BookOpen,
   Flame,
+  Loader2,
   LogOut,
   Menu,
   MessageSquarePlus,
@@ -38,6 +39,12 @@ export function AppShell({
   const pathname = usePathname();
   const router = useRouter();
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [navigatingHref, setNavigatingHref] = useState<string | null>(null);
+  const [signingOut, setSigningOut] = useState(false);
+
+  useEffect(() => {
+    setNavigatingHref(null);
+  }, [pathname]);
 
   const isAdmin = profile.role === "admin";
   const isNoteTaker = profile.role === "note_taker" || isAdmin;
@@ -50,6 +57,7 @@ export function AppShell({
         : "Student";
 
   const handleSignOut = async () => {
+    setSigningOut(true);
     const supabase = createClient();
     await supabase.auth.signOut();
     router.push("/login");
@@ -114,6 +122,10 @@ export function AppShell({
           ) : (
             <Link
               href="/"
+              onClick={() => {
+                if (pathname !== "/") setNavigatingHref("/");
+                setMobileOpen(false);
+              }}
               className="w-full flex items-center gap-2 rounded-lg bg-[#c96442] px-3 py-2 text-sm font-medium text-white hover:bg-[#b45333] transition-colors mb-2"
             >
               <MessageSquarePlus className="h-4 w-4" />
@@ -127,20 +139,29 @@ export function AppShell({
               item.href === "/"
                 ? pathname === "/"
                 : pathname.startsWith(item.href);
+            const isPending = navigatingHref === item.href && !active;
 
             return (
               <Link
                 key={item.href}
                 href={item.href}
-                onClick={() => setMobileOpen(false)}
-                className={`flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
-                  active
+                onClick={() => {
+                  if (!active) setNavigatingHref(item.href);
+                  setMobileOpen(false);
+                }}
+                className={`flex items-center justify-between gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
+                  active || isPending
                     ? "bg-[#e7e4da] text-[#1f1e1b]"
                     : "text-[#636058] hover:bg-[#eae7de] hover:text-[#1f1e1b]"
                 }`}
               >
-                <Icon className="h-4 w-4 shrink-0" />
-                <span>{item.label}</span>
+                <span className="flex items-center gap-2.5 min-w-0">
+                  <Icon className="h-4 w-4 shrink-0" />
+                  <span className="truncate">{item.label}</span>
+                </span>
+                {isPending && (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#c96442] shrink-0" />
+                )}
               </Link>
             );
           })}
@@ -187,10 +208,15 @@ export function AppShell({
           </div>
           <button
             onClick={handleSignOut}
+            disabled={signingOut}
             title="Sign out"
-            className="p-2 rounded-lg text-[#636058] hover:bg-[#e5e2d9] hover:text-[#1f1e1b] transition-colors cursor-pointer"
+            className="p-2 rounded-lg text-[#636058] hover:bg-[#e5e2d9] hover:text-[#1f1e1b] disabled:opacity-50 transition-colors cursor-pointer"
           >
-            <LogOut className="h-4 w-4" />
+            {signingOut ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <LogOut className="h-4 w-4" />
+            )}
           </button>
         </div>
       </div>
